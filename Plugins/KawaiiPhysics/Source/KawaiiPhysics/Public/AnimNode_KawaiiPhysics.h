@@ -37,6 +37,7 @@ class UKawaiiPhysics_CustomExternalForce;
 class UKawaiiPhysicsLimitsDataAsset;
 class UKawaiiPhysicsBoneConstraintsDataAsset;
 class UMirrorDataTable;
+struct FKawaiiPhysicsMirrorTableCache;
 
 #if ENABLE_ANIM_DEBUG
 extern KAWAIIPHYSICS_API TAutoConsoleVariable<bool> CVarAnimNodeKawaiiPhysicsEnable;
@@ -132,6 +133,14 @@ struct FKawaiiPhysicsTransientForceStore
 {
 	TArray<FKawaiiPhysicsTransientExternalForce> Items;
 	TArray<FKawaiiPhysicsActiveSettingsMultiplier> SettingsMultiplierItems;
+	// Worker-owned consume buffers exchange capacity with the producer under Queue->Mutex.
+	// Contents are reset after each consume; copied nodes start with independent empty buffers.
+	TArray<FKawaiiPhysicsTransientExternalForce> ConsumingForces;
+	TArray<FKawaiiPhysicsTransientGustRequest> ConsumingGusts;
+	TArray<FKawaiiPhysicsTransientForceStopRequest> ConsumingStops;
+	TArray<FKawaiiPhysicsSettingsMultiplierRequest> ConsumingSettingsMultipliers;
+	TArray<FKawaiiPhysicsSettingsMultiplierPushRequest> ConsumingSettingsMultiplierPushes;
+	TArray<FKawaiiPhysicsTransientForceStopRequest> ConsumingSettingsMultiplierStops;
 	TSharedPtr<FKawaiiPhysicsTransientForceQueue, ESPMode::ThreadSafe> Queue =
 		MakeShared<FKawaiiPhysicsTransientForceQueue, ESPMode::ThreadSafe>();
 
@@ -1023,6 +1032,12 @@ private:
 	bool bMirrorSkeletonMissingWarned = false;
 #endif
 
+	// PIE caches only skeleton-derived mirror tables. Immutable snapshots are safe across copied nodes.
+#if WITH_EDITOR
+	bool bCacheMirrorTablesForPIE = false;
+	TSharedPtr<const FKawaiiPhysicsMirrorTableCache, ESPMode::ThreadSafe> CachedMirrorTables;
+#endif
+
 	// --- Shared Collision ---
 	// Subsystemとowner ActorはGameThread(OnInitializeAnimInstance)で1回解決してキャッシュする（Evaluate(AnyThread)での
 	// GetWorld/GetSubsystem/GetOwnerナビゲーション回避）。ファミリーrootはアタッチ変更追従のためEvaluate側で都度解決する。
@@ -1068,6 +1083,9 @@ private:
 	FName SimpleWorldReaderKeyObjectName;
 	EKawaiiPhysicsSimpleWorldCollisionSource SimpleWorldResolvedSource =
 		EKawaiiPhysicsSimpleWorldCollisionSource::Local;
+	EKawaiiPhysicsSimpleWorldCollisionSource InitializedSimpleWorldSource =
+		EKawaiiPhysicsSimpleWorldCollisionSource::Local;
+	FGameplayTag InitializedSimpleWorldSharedTag;
 	int32 SimpleWorldAutoResolveCountdown = 0;
 	bool bSimpleWorldDescSent = false;
 	bool bSimpleWorldCollisionInitialized = false;
@@ -1090,6 +1108,9 @@ private:
 #if WITH_DEV_AUTOMATION_TESTS
 	TSharedPtr<FKawaiiPhysicsSimpleWorldCollisionEntry> SimpleWorldAutomationLocalEntry;
 	TSharedPtr<FKawaiiPhysicsSimpleWorldCollisionEntry> SimpleWorldAutomationSharedEntry;
+	// InitializeSimpleWorldCollisionが実処理に入った回数。reader再試行スロットルの効きをテストから数えるための診断専用カウンタ
+	// Number of times InitializeSimpleWorldCollision entered its real work; diagnostics-only counter so tests can verify the reader retry throttle
+	int32 NumSimpleWorldInitializeAttempts = 0;
 #endif
 	// 形状 Slot 用のワールド空間スクラッチ / World-space scratch for the shape Slot
 	FKawaiiPhysicsSharedCollisionData SimpleWorldMergedScratch;
@@ -1156,6 +1177,14 @@ private:
 	// unconsumed component movement carries to the next stepping frame (0 holds it when NumSteps==0). 1 for legacy/teleport.
 	float PreSkelCompTransformConsumeFraction = 1.0f;
 
+	// WarmUp() のループ中だけ true。外力は永続クロックの前進を抑制する
+	// True only inside the WarmUp() loop; external forces suppress persistent clock advances
+	bool bIsWarmingUp = false;
+	// GameThread で取得し、共有風の Worker 評価で使うゲーム内時刻 / Game time cached on the game thread for shared wind evaluation.
+	TOptional<double> SharedWindGameTimeSeconds;
+	TWeakObjectPtr<UWorld> SharedWindWorld;
+	uint32 SharedWindClockGeneration = 0;
+
 #if WITH_EDITORONLY_DATA
 	bool bEditing = false;
 	double LastEvaluatedTime = 0.0;
@@ -1171,8 +1200,9 @@ public:
 	virtual void CacheBones_AnyThread(const FAnimationCacheBonesContext& Context) override;
 	virtual bool NeedsDynamicReset() const override { return true; }
 	virtual void ResetDynamics(ETeleportType InTeleportType) override;
-	// GameThreadで1回だけ呼ばれる初期化。警告ログ用の識別名収集とbEditing判定をここで行う（毎フレームのPreUpdateを避けるため）
-	// Called once on the GameThread. Collects warning-log identifier names and resolves bEditing here (to avoid a per-frame PreUpdate)
+	virtual bool HasPreUpdate() const override { return true; }
+	virtual void PreUpdate(const UAnimInstance* InAnimInstance) override;
+	// GameThreadで1回だけ呼ばれる初期化。警告ログ用の識別名収集とbEditing判定 / One-time game-thread initialization for diagnostics and editor state.
 	virtual bool NeedsOnInitializeAnimInstance() const override { return true; }
 	virtual void OnInitializeAnimInstance(const FAnimInstanceProxy* InProxy, const UAnimInstance* InAnimInstance) override;
 	// End of FAnimNode_Base interface
@@ -1227,6 +1257,20 @@ public:
 	{
 		return bInSubstep ? StepDeltaTime : DeltaTime;
 	}
+
+	/**
+	 * WarmUp() のループ中かどうかを返す。warm-up は 1 回の評価内で外力の PreApply を WarmUpFrames 回呼ぶため、
+	 * 共有クロックのような永続的な時間を進める外力はこれを見て前進を抑制する。
+	 * Returns whether the WarmUp() loop is running. Warm-up calls each external force's PreApply WarmUpFrames
+	 * times within a single evaluation, so forces that advance persistent time (e.g. a shared clock) hold still.
+	 */
+	bool IsWarmingUp() const
+	{
+		return bIsWarmingUp;
+	}
+
+	const TOptional<double>& GetSharedWindGameTimeSeconds() const { return SharedWindGameTimeSeconds; }
+	uint32 GetSharedWindClockGeneration() const { return SharedWindClockGeneration; }
 
 	/**
 	 * 現在読み込んでいるシンプルワールドコリジョン形状数を返す。
@@ -1541,6 +1585,7 @@ protected:
 	 * mid-eval, is not supported).
 	 */
 	void InitializeSharedCollision();
+	void UpdateSharedCollisionRegistration();
 
 	/**
 	 * 計算済みコリジョンをSubsystemに公開する（AnyThread）
@@ -1564,6 +1609,12 @@ protected:
 	bool IsSharedProviderAlive(const FKawaiiPhysicsSimpleWorldRegistryKey& Key, uint64 CurrentFrame) const;
 
 	/**
+	 * provider不在のShared readerが今回の評価で再初期化を試みてよいかを返す（AnyThread）
+	 * Returns whether a provider-less Shared reader may retry initialization on this evaluation (any thread)
+	 */
+	bool ShouldRetrySimpleWorldReaderInitialize() const;
+
+	/**
 	 * 現在の設定からシンプルワールドコリジョンのDescを構築する（AnyThread、UObjectをdereferenceしない）
 	 * Build the Simple World Collision Desc from current settings (any thread; does not dereference UObject)
 	 */
@@ -1571,9 +1622,13 @@ protected:
 
 	/**
 	 * シンプルワールドコリジョンを読み取り、シミュレーション空間に変換する（AnyThread）
-	 * Read Simple World Collision and convert to simulation space (any thread)
+	 * bInitializeAlreadyAttempted は「この評価でEvaluate側が既にInitializeSimpleWorldCollisionを試みた」ことを示し、
+	 * trueならEntry未取得のreader再試行をここでは行わない（1評価あたりInitializeは最大1回）
+	 * Read Simple World Collision and convert to simulation space (any thread).
+	 * bInitializeAlreadyAttempted tells this function that Evaluate already tried InitializeSimpleWorldCollision on this
+	 * evaluation; when true the reader retry is skipped here, so initialization runs at most once per evaluation.
 	 */
-	void UpdateSimpleWorldCollisionLimits(FComponentSpacePoseContext& Output);
+	void UpdateSimpleWorldCollisionLimits(FComponentSpacePoseContext& Output, bool bInitializeAlreadyAttempted = false);
 
 	/**
 	 * SimpleWorld の収集半径がチェーン到達距離を覆うか 1 回だけ確認する（AnyThread）

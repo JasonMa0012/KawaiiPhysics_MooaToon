@@ -6,6 +6,7 @@
 #include "AnimNode_KawaiiPhysicsSharedPublisherInternal.h"
 #include "KawaiiPhysics.h"
 #include "KawaiiPhysicsSharedCollisionSubsystem.h"
+#include "KawaiiPhysicsWindPresetDataAsset.h"
 #include "Animation/AnimInstance.h"
 #include "Components/SkeletalMeshComponent.h"
 #include "Engine/World.h"
@@ -38,13 +39,15 @@ namespace
 		bool bEnabled,
 		const FKawaiiPhysicsSimpleWorldCollisionSettings& SimpleWorld,
 		bool bWindEnabled,
-		float WindTimeScale)
+		float WindTimeScale,
+		FKawaiiPhysics_ExternalForce_ProceduralWind* SharedWind = nullptr)
 	{
 		FKawaiiPhysicsSharedPublishInputs Inputs;
 		Inputs.bEnabled = bEnabled;
 		Inputs.SimpleWorld = SimpleWorld;
 		Inputs.bWindEnabled = bWindEnabled;
 		Inputs.WindTimeScale = WindTimeScale;
+		Inputs.SharedWind = SharedWind;
 		return Inputs;
 	}
 }
@@ -62,16 +65,33 @@ void FKawaiiPhysicsSharedPublishHelper::SetDebugTag(FGameplayTag InDebugTag)
 void FKawaiiPhysicsSharedPublishHelper::SetEntries(
 	TSharedPtr<FKawaiiPhysicsSharedPublisherEntry> InPublisherEntry,
 	TSharedPtr<FKawaiiPhysicsSimpleWorldCollisionEntry> InSimpleWorldEntry,
-	TWeakObjectPtr<const USkeletalMeshComponent> InSkelComp)
+	TWeakObjectPtr<const USkeletalMeshComponent> InSkelComp,
+	bool bInProviderDescRegistered)
 {
 	PublisherEntry = MoveTemp(InPublisherEntry);
 	SimpleWorldEntry = MoveTemp(InSimpleWorldEntry);
 	SkelComp = InSkelComp;
 	LastSentDesc.Reset();
+	// PreUpdate が provider として Entry を作った場合は Desc が既に載っているので、publish に負けたときの取り下げ責任をここで引き継ぐ
+	bProviderDescRegistered = bInProviderDescRegistered;
+	// Entry が変わると消費側も新しい serial で採用し直すので、LastPublishedState を「消費側が持っている値」として使わない
+	bHasPublishedToCurrentEntry = false;
 	bNeedsEntryReacquire = false;
+	bNeedsSimpleWorldEntryReacquire = false;
 #if !UE_BUILD_SHIPPING
 	bProviderConflictWarningLogged = false;
 #endif
+}
+
+void FKawaiiPhysicsSharedPublishHelper::SetSimpleWorldEntry(
+	TSharedPtr<FKawaiiPhysicsSimpleWorldCollisionEntry> InSimpleWorldEntry,
+	bool bInProviderDescRegistered)
+{
+	SimpleWorldEntry = MoveTemp(InSimpleWorldEntry);
+	LastSentDesc.Reset();
+	// SetEntries と同じく、PreUpdate が provider として取り直した Entry には既に Desc が載っている
+	bProviderDescRegistered = bInProviderDescRegistered;
+	bNeedsSimpleWorldEntryReacquire = false;
 }
 
 void FKawaiiPhysicsSharedPublishHelper::ReleaseEntries()
@@ -81,16 +101,23 @@ void FKawaiiPhysicsSharedPublishHelper::ReleaseEntries()
 		SimpleWorldEntry->RemoveDesc(SourceID);
 	}
 
-	if (PublisherEntry.IsValid() && PublisherEntry->GetProviderID() == SourceID)
+	if (PublisherEntry.IsValid())
 	{
-		PublisherEntry->MarkExpired();
+		// 所有権確認と期限切れは同じロック区間で行う（別々だと claim の割り込みで新 provider の Entry を expire してしまう）
+		PublisherEntry->MarkExpiredIfProvider(SourceID);
 	}
 
 	PublisherEntry.Reset();
 	SimpleWorldEntry.Reset();
 	SkelComp.Reset();
 	LastSentDesc.Reset();
+	bProviderDescRegistered = false;
+	// Entry を手放した後に古い累積を持ち越さない
+	PendingDeltaTime = 0.0f;
+	LastWindGameTimeSeconds.Reset();
+	bHasPublishedToCurrentEntry = false;
 	bNeedsEntryReacquire = false;
+	bNeedsSimpleWorldEntryReacquire = false;
 #if !UE_BUILD_SHIPPING
 	bProviderConflictWarningLogged = false;
 #endif
@@ -101,44 +128,66 @@ void FKawaiiPhysicsSharedPublishHelper::ResetEffectiveValues(const FKawaiiPhysic
 	bEffectiveEnabled = Defaults.bEnabled;
 	EffectiveSimpleWorldSettings = Defaults.SimpleWorld;
 	LastInputs = Defaults;
+	// PendingDeltaTime は触らない。同じ Entry を保持したままの reinit（Persona のプリセット変更等）では消費側が serial を持ったまま外挿を続けているので、停止区間の累積は再開時にそのまま追いつきへ使う（累積を捨てるのは Entry を手放す ReleaseEntries と Entry 無しの早期 return だけ）
 }
 
-bool FKawaiiPhysicsSharedPublishHelper::ApplyInputChanges(const FKawaiiPhysicsSharedPublishInputs& Inputs)
+// World 時計を持たない呼び出し元の互換経路。実ノードは PreUpdate で取得したゲーム内時刻を渡す。
+void FKawaiiPhysicsSharedPublishHelper::AccumulatePendingDeltaTime(const float DeltaSeconds)
 {
+	PendingDeltaTime += FMath::Max(DeltaSeconds, 0.0f);
+}
+
+void FKawaiiPhysicsSharedPublishHelper::ResetWindClock()
+{
+	LastWindGameTimeSeconds.Reset();
+	PendingDeltaTime = 0.0f;
+}
+
+// 変化した項目を呼び出し側へ返す（Pending 消費で上書きされた分を同フレームに戻すため）
+FKawaiiPhysicsSharedPublishHelper::FInputChangeFlags FKawaiiPhysicsSharedPublishHelper::ApplyInputChanges(
+	const FKawaiiPhysicsSharedPublishInputs& Inputs)
+{
+	FInputChangeFlags Changes;
 	if (!LastInputs.IsSet())
 	{
 		LastInputs = Inputs;
-		return false;
+		return Changes;
 	}
 
 	const FKawaiiPhysicsSharedPublishInputs& Previous = LastInputs.GetValue();
-	bool bChanged = false;
 	if (Previous.bEnabled != Inputs.bEnabled)
 	{
 		bEffectiveEnabled = Inputs.bEnabled;
-		bChanged = true;
+		Changes.bEnabledChanged = true;
 	}
 	if (!AreSimpleWorldSettingsEqual(Previous.SimpleWorld, Inputs.SimpleWorld))
 	{
 		EffectiveSimpleWorldSettings = Inputs.SimpleWorld;
-		bChanged = true;
+		Changes.bSimpleWorldSettingsChanged = true;
 	}
 
 	LastInputs = Inputs;
-	return bChanged;
+	return Changes;
 }
 
 void FKawaiiPhysicsSharedPublishHelper::UnregisterProviderDesc()
 {
-	if (SimpleWorldEntry.IsValid() && LastSentDesc.IsSet())
+	// PreUpdate の FindOrCreate（provider）で登録された Desc は LastSentDesc を伴わないので、
+	// 登録済みフラグも見て取り下げる（負け側の設定が BuildMergedDesc に混ざったまま age-out を待つのを防ぐ）
+	if (SimpleWorldEntry.IsValid() && (LastSentDesc.IsSet() || bProviderDescRegistered))
 	{
 		SimpleWorldEntry->RemoveDesc(SourceID);
 	}
 	LastSentDesc.Reset();
+	// 取り下げ済みなので、拒否が続くフレームで DescLock を取り直さない
+	bProviderDescRegistered = false;
 }
 
 // 所有権を確定してから Desc を登録し Pending を消費する
-//（拒否された Publisher が収集設定や BP 要求を汚染しないため）
+//（拒否された Publisher が収集設定や BP 要求を汚染しないため）。
+// 所有権が前フレームから自分にあるフレームは publish 前に Pending 消費と風の更新を済ませ、publish を 1 回で終わらせる。
+// claim フレーム（provider 不在・期限切れからの取り直し）だけは受理後に消費し、変化があれば同フレームに publish し直す
+// 所有権判定は ReadProviderSnapshot の 1 回読みで行う（別々の読み取りだと claim の割り込みで所有権を誤認する）。
 bool FKawaiiPhysicsSharedPublishHelper::Update(
 	const FKawaiiPhysicsSharedPublishInputs& Inputs,
 	const TSharedPtr<FKawaiiProceduralWindRuntimeState, ESPMode::ThreadSafe>& WindRuntimeState,
@@ -146,30 +195,90 @@ bool FKawaiiPhysicsSharedPublishHelper::Update(
 	uint64 CurrentFrame,
 	uint64 ProviderMaxAgeFrames)
 {
-	if (!PublisherEntry.IsValid() || !SimpleWorldEntry.IsValid() || SourceID == 0)
+	if (!PublisherEntry.IsValid() || SourceID == 0)
 	{
+		// Publisher Entry を持たない間の累積は捨てる（取り直したときは消費側も新しい serial で採用し直すため）
+		PendingDeltaTime = 0.0f;
 		bNeedsEntryReacquire = true;
 		return false;
 	}
 
+	// ゲーム内時刻の差分なら、AnimInstance の PreUpdate 自体が止まった期間も回収できる。
+	// World を持たない呼び出し元だけ従来の dt 積算を使う。
+	float EffectiveDeltaTime = FMath::Max(FMath::Max(DeltaTime, 0.0f), PendingDeltaTime);
+	if (Inputs.GameTimeSeconds.IsSet() && LastWindGameTimeSeconds.IsSet())
+	{
+		EffectiveDeltaTime = static_cast<float>(FMath::Max(0.0,
+			Inputs.GameTimeSeconds.GetValue() - LastWindGameTimeSeconds.GetValue()));
+	}
+	LastWindGameTimeSeconds = Inputs.GameTimeSeconds;
+	PendingDeltaTime = 0.0f;
+
+	// クロックの前進は所有権判定より前に済ませる。
+	// claim フレームは受理判定のために BuildDescAndState → PublishState を先に行うので、ここで進めておかないと
+	// 最初に見える serial には前フレームの Time が載り、別 AnimBlueprint の消費側が並列評価でその中間 publish を読むと巻き戻る。
+	// Pending 要求の消費は従来どおり受理後に行う（拒否された Publisher が BP 要求を消費しないため）。
+	// 所有権に関係なく自分の SharedWind のクロックだけを進める
+	//（別 provider に所有されていても自分の publish は行われず、消費側は他 provider の Time を読むので害は無い）。
+	// 消費側は serial 未変化のフレームを、最後に publish した PublisherTimeScale / bPublisherWindEnabled
+	//（BuildDescAndState が State.Wind へ入れる SharedWind->TimeScale と bEffectiveEnabled && SharedWind->bIsEnabled と同じ値）
+	// で外挿する。別 AnimBlueprint の消費側は同じフレームで Publisher より先に評価されることがあるので、
+	// Publisher も当フレーム分を同じ値で進めてから新しい要求を取り込み、新しい scale は次フレーム以降の外挿用として publish する。
+	// こうすると評価順に関係なく publish 値 ≥ 消費側の外挿値になる（位相のポップ・突風エンベロープの巻き戻しを防ぐ）。
+	// 停止中に UPROPERTY の TimeScale / Enabled が変わった場合も、ApplyInputChanges より前に進めるので同じ規則になる。
+	// AdvanceWindTime は struct の現在 TimeScale を掛けてしまうので使わず、Time へ直接加算する
+	//（Helper は Worker 上で SharedWind の唯一の書き手なので lock は要らない）
+	if (Inputs.SharedWind && Inputs.SharedWind->RuntimeState.IsValid() && EffectiveDeltaTime > 0.0f)
+	{
+		const bool bCarriedEnabled = bHasPublishedToCurrentEntry
+			? LastPublishedState.Wind.bPublisherWindEnabled
+			: (Inputs.SharedWind->bIsEnabled && bEffectiveEnabled);
+		const float CarriedTimeScale = bHasPublishedToCurrentEntry
+			? LastPublishedState.Wind.PublisherTimeScale
+			: Inputs.SharedWind->TimeScale;
+		if (bCarriedEnabled)
+		{
+			Inputs.SharedWind->RuntimeState->Time += EffectiveDeltaTime * CarriedTimeScale;
+			Inputs.SharedWind->RuntimeState->UnscaledTime += EffectiveDeltaTime;
+		}
+	}
+
 	// 所有権を先に確認する。生存中の別 provider がいる間は Desc も Pending も触らない。
 	// ロックは PublisherEntry / SimpleWorldEntry を 1 つずつ取り、同時に 2 つ以上保持しない。
-	const uint64 CurrentProviderID = PublisherEntry->GetProviderID();
-	const bool bOwnedByOther = CurrentProviderID != 0
-		&& CurrentProviderID != SourceID
-		&& !PublisherEntry->IsExpired(CurrentFrame, ProviderMaxAgeFrames);
+	// 所有権と期限切れは同じロック区間のスナップショットで判定する（別々に読むと claim の割り込みで旧 provider が自分を生存 provider と誤認する）。
+	const FKawaiiPhysicsSharedPublisherEntry::FProviderSnapshot Snapshot =
+		PublisherEntry->ReadProviderSnapshot(CurrentFrame, ProviderMaxAgeFrames);
+	const bool bOwnedByOther = Snapshot.ProviderID != 0
+		&& Snapshot.ProviderID != SourceID
+		&& !Snapshot.bExpired;
+	// 前フレームから自分が provider のままなら、publish 前に Pending を消費して 1 回だけ publish できる
+	const bool bAlreadyProvider = Snapshot.ProviderID == SourceID && !Snapshot.bExpired;
 
 	if (!bOwnedByOther)
 	{
 		// UPROPERTY 入力の変化は共有状態に触らないので publish 前に実効値へ取り込む
 		//（風の Time 積算が UPROPERTY の Enabled 変化に同フレームで追従するため）。
-		ApplyInputChanges(Inputs);
+		const FInputChangeFlags InputChanges = ApplyInputChanges(Inputs);
 
-		// RuntimeState->Mutex は PendingParams / PendingGust / PendingGustStop 用。
-		// このノードでは ProceduralWind::PreApply が走らないため、Time は Publisher Update が唯一の書き手になる。
-		if (WindRuntimeState.IsValid() && Inputs.bWindEnabled && bEffectiveEnabled)
+		// 同フレームに UPROPERTY 変化と Pending 要求が競合したら UPROPERTY 値が勝つ（docs §5-(b) 手順 2）。
+		// Pending 消費の後に当フレームの変化分だけを戻す（変化していない項目は Pending の上書きを残す）
+		const auto ReapplyChangedInputs = [&]()
 		{
-			WindRuntimeState->Time += FMath::Max(DeltaTime, 0.0f) * Inputs.WindTimeScale;
+			if (InputChanges.bEnabledChanged)
+			{
+				bEffectiveEnabled = Inputs.bEnabled;
+			}
+			if (InputChanges.bSimpleWorldSettingsChanged)
+			{
+				EffectiveSimpleWorldSettings = Inputs.SimpleWorld;
+			}
+		};
+
+		if (!Inputs.SharedWind && WindRuntimeState.IsValid() && Inputs.bWindEnabled && bEffectiveEnabled)
+		{
+			// SharedWind 本体が無い既存テスト互換経路では、従来どおり publish 前に Time だけを直接進める。
+			WindRuntimeState->Time += EffectiveDeltaTime * Inputs.WindTimeScale;
+			WindRuntimeState->UnscaledTime += EffectiveDeltaTime;
 		}
 
 		FKawaiiPhysicsSimpleWorldCollisionDesc Desc;
@@ -177,6 +286,8 @@ bool FKawaiiPhysicsSharedPublishHelper::Update(
 		const auto BuildDescAndState = [&]()
 		{
 			const bool bProviderDisabled = !(bEffectiveEnabled && EffectiveSimpleWorldSettings.bEnabled);
+			const bool bEffectiveWindEnabled = bEffectiveEnabled &&
+				(Inputs.SharedWind ? Inputs.SharedWind->bIsEnabled : Inputs.bWindEnabled);
 			Desc = KawaiiPhysicsSimpleWorldCollision::BuildSimpleWorldCollisionDesc(EffectiveSimpleWorldSettings);
 			Desc.bProviderDisabled = bProviderDisabled;
 
@@ -185,58 +296,138 @@ bool FKawaiiPhysicsSharedPublishHelper::Update(
 			State.GatherScope = Desc.GatherScope;
 			State.SimpleWorldDesc = Desc;
 			State.SimpleWorldSettings = EffectiveSimpleWorldSettings;
-			State.Wind.bPublisherWindEnabled = Inputs.bWindEnabled && bEffectiveEnabled;
+			State.Wind.bPublisherWindEnabled = bEffectiveWindEnabled;
 			State.Wind.Time = WindRuntimeState.IsValid() ? WindRuntimeState->Time : 0.0f;
-			State.Wind.PublisherTimeScale = Inputs.WindTimeScale;
+			State.Wind.UnscaledTime = WindRuntimeState.IsValid() ? WindRuntimeState->UnscaledTime : 0.0f;
+			State.Wind.GameTimeSeconds = Inputs.GameTimeSeconds;
+			// 消費側が次フレーム以降の外挿に使う scale として、SharedWind があればその現在値を配る
+			State.Wind.PublisherTimeScale = Inputs.SharedWind ? Inputs.SharedWind->TimeScale : Inputs.WindTimeScale;
+			if (Inputs.SharedWind)
+			{
+				State.Wind.Params = Inputs.SharedWind->BuildSharedWindParams();
+				// ActiveGust はこの直前の ConsumePendingRequests と同じ Worker 上でのみ更新されるため、ここでは Mutex を取らない。
+				State.Wind.ActiveGust = Inputs.SharedWind->RuntimeState.IsValid()
+					? Inputs.SharedWind->RuntimeState->ActiveGust
+					: FKawaiiProceduralWindActiveGust();
+			}
 		};
-		BuildDescAndState();
 
-		if (PublisherEntry->PublishState(State, SourceID, CurrentFrame, ProviderMaxAgeFrames))
+		// BP からの Pending 要求の消費と SharedWind の gust / Time / Scope 更新をまとめて行う（何か処理したら true）
+		const auto ProcessPendingAndWind = [&]() -> bool
 		{
-			// ここから先は自分が provider。BP からの Pending 要求はこの段階で初めて消費する。
-			bool bEffectiveValuesChanged = false;
+			bool bProcessed = false;
+
 			FKawaiiPhysicsSharedPublisherEntry::FPendingPublisherRequests Pending;
 			if (PublisherEntry->ConsumePendingPublisherRequests(Pending))
 			{
+				// 実効値への上書き。当フレームに同じ項目の UPROPERTY も変わっていれば、
+				// この後の ReapplyChangedInputs が UPROPERTY 値へ戻す（docs §5-(b) 手順 2）
 				if (Pending.Enabled.IsSet())
 				{
 					bEffectiveEnabled = Pending.Enabled.GetValue();
-					bEffectiveValuesChanged = true;
+					bProcessed = true;
 				}
 				if (Pending.SimpleWorldSettings.IsSet())
 				{
 					EffectiveSimpleWorldSettings = Pending.SimpleWorldSettings.GetValue();
-					bEffectiveValuesChanged = true;
+					bProcessed = true;
+				}
+				if (Pending.WindParams.IsSet())
+				{
+					if (Inputs.SharedWind)
+					{
+						// 風の live 値と publish 値の真実を SharedWind の struct 1 つに揃えるため、リクエストは永続上書きとして扱う。
+						Inputs.SharedWind->RequestDynamicParams(Pending.WindParams.GetValue());
+						bProcessed = true;
+					}
+					else
+					{
+						// SharedWind 本体が無い互換経路では publish 先が無いため、風パラメータ要求はここで破棄する。
+					}
 				}
 			}
 
-			// Pending で実効値が変わったので、同じフレームのうちに最新値で publish し直す（自分が provider なので受理される）
-			if (bEffectiveValuesChanged)
+			if (Inputs.SharedWind)
 			{
+				PendingGustBuffer.Reset();
+				PublisherEntry->ConsumePendingGustRequests(PendingGustBuffer);
+				for (const FKawaiiPhysicsSharedPublisherGustRequest& Gust : PendingGustBuffer)
+				{
+					if (Gust.bStop)
+					{
+						Inputs.SharedWind->RequestGustStop(Gust.BlendOutTime);
+					}
+					else
+					{
+						Inputs.SharedWind->RequestGust(Gust.Strength, Gust.RiseTime, Gust.DecayTime, Gust.HoldTime, Gust.bRealTimeEnvelope);
+					}
+				}
+
+				Inputs.SharedWind->ConsumePendingRequests();
+				// Time は当フレーム分まで Update の冒頭で進め済み。ここで新しい TimeScale / 有効フラグを掛け直すと、
+				// 先に評価された消費側が旧 scale で外挿した値より手前を publish して巻き戻す
+				Inputs.SharedWind->RecordScopeSample();
+				bProcessed = true;
+			}
+
+			return bProcessed;
+		};
+
+		if (bAlreadyProvider)
+		{
+			// 所有権が確定済みのフレームは、Time 積算まで済ませた最新状態を 1 回だけ publish する
+			//（publish 前に消費しても、他 provider に横取りされる余地は前フレームの所有権で塞がれている）
+			ProcessPendingAndWind();
+			ReapplyChangedInputs();
+		}
+
+		BuildDescAndState();
+
+		if (PublisherEntry->PublishState(State, SourceID, CurrentFrame, ProviderMaxAgeFrames))
+		{
+#if WITH_DEV_AUTOMATION_TESTS
+			// claim フレームの最初の publish（受理判定）に当フレーム分までの追いつきが載っているかをテストから確認する
+			bLastUpdateWasClaim = !bAlreadyProvider;
+			if (!bAlreadyProvider)
+			{
+				LastClaimPublishedWindTime = State.Wind.Time;
+			}
+#endif
+
+			// claim フレームはここで初めて自分が provider になるので、受理後に Pending を消費する
+			//（拒否された Publisher が BP 要求を消費しないため）。反映があれば最新値で publish し直す
+			if (!bAlreadyProvider && ProcessPendingAndWind())
+			{
+				ReapplyChangedInputs();
 				BuildDescAndState();
 				PublisherEntry->PublishState(State, SourceID, CurrentFrame, ProviderMaxAgeFrames);
 			}
 
 			LastPublishedState = State;
 			LastPublishSerial = PublisherEntry->GetPublishSerial();
+			// 次のフレームの前進は、消費側の外挿と同じくこの State の TimeScale / Enabled で行う
+			bHasPublishedToCurrentEntry = true;
 			bNeedsEntryReacquire = false;
 #if !UE_BUILD_SHIPPING
 			bProviderConflictWarningLogged = false;
 #endif
 
 			// provider として受理されてから SimpleWorld Entry へ Desc を登録・heartbeat する
-			if (!LastSentDesc.IsSet() || !(LastSentDesc.GetValue() == Desc))
+			if (!SimpleWorldEntry.IsValid())
 			{
-				SimpleWorldEntry->SetDesc(SourceID, Desc, CurrentFrame, SkelComp, true);
-				LastSentDesc = Desc;
-#if WITH_DEV_AUTOMATION_TESTS
-				++NumSetDescCalls;
-#endif
+				bNeedsSimpleWorldEntryReacquire = true;
+				return true;
 			}
-			else if (!SimpleWorldEntry->MarkRead(SourceID, CurrentFrame))
+			if (!LastSentDesc.IsSet() || !(LastSentDesc.GetValue() == Desc)
+				|| !SimpleWorldEntry->MarkRead(SourceID, CurrentFrame))
 			{
-				SimpleWorldEntry->SetDesc(SourceID, Desc, CurrentFrame, SkelComp, true);
+				if (!SimpleWorldEntry->SetDesc(SourceID, Desc, CurrentFrame, SkelComp, true))
+				{
+					bNeedsSimpleWorldEntryReacquire = true;
+					return true;
+				}
 				LastSentDesc = Desc;
+				bProviderDescRegistered = true;
 #if WITH_DEV_AUTOMATION_TESTS
 				++NumSetDescCalls;
 #endif
@@ -286,11 +477,14 @@ FAnimNode_KawaiiPhysicsSharedPublisher::FAnimNode_KawaiiPhysicsSharedPublisher(
 	, SharedGroupTag(Other.SharedGroupTag)
 	, SimpleWorldCollision(Other.SimpleWorldCollision)
 	, SharedWind(Other.SharedWind)
+	, WindPresetDataAsset(Other.WindPresetDataAsset)
+	, WindPresetTag(Other.WindPresetTag)
 	, ResolvedTag(Other.ResolvedTag)
 	, PreUpdateFrame(Other.PreUpdateFrame)
 	, ProviderMaxAgeFrames(Other.ProviderMaxAgeFrames)
 #if !UE_BUILD_SHIPPING
 	, bInvalidTagWarningLogged(Other.bInvalidTagWarningLogged)
+	, bInvalidWindPresetWarningLogged(Other.bInvalidWindPresetWarningLogged)
 #endif
 #if WITH_EDITORONLY_DATA
 	, LastUpdatedTime(Other.LastUpdatedTime)
@@ -320,6 +514,8 @@ FAnimNode_KawaiiPhysicsSharedPublisher& FAnimNode_KawaiiPhysicsSharedPublisher::
 	SharedGroupTag = Other.SharedGroupTag;
 	SimpleWorldCollision = Other.SimpleWorldCollision;
 	SharedWind = Other.SharedWind;
+	WindPresetDataAsset = Other.WindPresetDataAsset;
+	WindPresetTag = Other.WindPresetTag;
 	ResolvedTag = Other.ResolvedTag;
 	PreUpdateFrame = Other.PreUpdateFrame;
 	ProviderMaxAgeFrames = Other.ProviderMaxAgeFrames;
@@ -328,10 +524,17 @@ FAnimNode_KawaiiPhysicsSharedPublisher& FAnimNode_KawaiiPhysicsSharedPublisher::
 #endif
 #if !UE_BUILD_SHIPPING
 	bInvalidTagWarningLogged = Other.bInvalidTagWarningLogged;
+	bInvalidWindPresetWarningLogged = Other.bInvalidWindPresetWarningLogged;
 #endif
 	CachedSubsystem.Reset();
 	CachedSkelComp.Reset();
 	CachedFamilyRoot.Reset();
+	CachedWindPresetDataAsset.Reset();
+	CachedWindWorld.Reset();
+	CachedWindGameTimeSeconds.Reset();
+	CachedWindPresetTag = FGameplayTag();
+	// SharedWind ごと代入し直したので、代入前のノードで取った退避値は捨てる（次の適用で新しい authored 値を退避する）
+	SharedWindBeforePreset.Reset();
 	bReinitRequested.store(true, std::memory_order_release);
 	InitializeHelper();
 	return *this;
@@ -362,7 +565,7 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::Initialize_AnyThread(const FAnimati
 	bReinitRequested.store(true, std::memory_order_release);
 	InitializeHelper();
 	Helper->ResetEffectiveValues(
-		MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale));
+		MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale, &SharedWind));
 }
 
 void FAnimNode_KawaiiPhysicsSharedPublisher::CacheBones_AnyThread(const FAnimationCacheBonesContext& Context)
@@ -379,6 +582,15 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::PreUpdate(const UAnimInstance* InAn
 	const USkeletalMeshComponent* SkelComp = InAnimInstance ? InAnimInstance->GetSkelMeshComponent() : nullptr;
 	AActor* Owner = SkelComp ? SkelComp->GetOwner() : nullptr;
 	UWorld* World = SkelComp ? SkelComp->GetWorld() : nullptr;
+	const double GameTime = World ? World->GetTimeSeconds() : 0.0;
+	if (CachedWindGameTimeSeconds.IsSet() &&
+		(CachedWindWorld != World || GameTime < CachedWindGameTimeSeconds.GetValue()))
+	{
+		SharedWind.ResetRuntimeState();
+		Helper->ResetWindClock();
+	}
+	CachedWindWorld = World;
+	CachedWindGameTimeSeconds = World ? TOptional<double>(GameTime) : TOptional<double>();
 	UKawaiiPhysicsSharedCollisionSubsystem* Subsystem =
 		World ? World->GetSubsystem<UKawaiiPhysicsSharedCollisionSubsystem>() : nullptr;
 	if (!SkelComp || !Owner || !World || !Subsystem)
@@ -395,7 +607,24 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::PreUpdate(const UAnimInstance* InAn
 	const bool bReinit = bReinitRequested.exchange(false, std::memory_order_acq_rel);
 	const bool bNeedsReacquire = Helper->NeedsEntryReacquire();
 	const bool bTagChanged = ResolvedTag != SharedGroupTag;
-	if (!bReinit && !bNeedsReacquire && !bTagChanged)
+	AActor* FamilyRoot = UKawaiiPhysicsSharedCollisionSubsystem::GetFamilyRoot(Owner);
+	const bool bContextChanged = CachedFamilyRoot != FamilyRoot || CachedSubsystem != Subsystem || CachedSkelComp != SkelComp;
+	const bool bWindPresetChanged =
+		CachedWindPresetDataAsset.Get() != WindPresetDataAsset.Get() || CachedWindPresetTag != WindPresetTag;
+	const bool bNeedsSimpleWorldReacquire = Helper->NeedsSimpleWorldEntryReacquire();
+	const bool bPresetTrigger = bReinit || bNeedsReacquire || bTagChanged || bWindPresetChanged || bContextChanged;
+	if (!bPresetTrigger && !bNeedsSimpleWorldReacquire)
+	{
+		return;
+	}
+
+	// プリセット適用は reinit / Publisher Entry 再取得 / Tag 変更 / FamilyRoot・Subsystem・SkelComp の変更 / プリセット差分のときだけ。
+	// SimpleWorld Entry だけの再取得では SharedWind（BP 上書き込み）に触らない
+	if (bPresetTrigger)
+	{
+		ApplySharedWindPreset();
+	}
+	if (bWindPresetChanged && !bReinit && !bNeedsReacquire && !bNeedsSimpleWorldReacquire && !bTagChanged && !bContextChanged)
 	{
 		return;
 	}
@@ -422,7 +651,6 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::PreUpdate(const UAnimInstance* InAn
 	bInvalidTagWarningLogged = false;
 #endif
 
-	AActor* FamilyRoot = UKawaiiPhysicsSharedCollisionSubsystem::GetFamilyRoot(Owner);
 	if (!FamilyRoot)
 	{
 		Helper->ReleaseEntries();
@@ -433,9 +661,8 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::PreUpdate(const UAnimInstance* InAn
 		return;
 	}
 
-	// 同じキーへの reinit では Entry を保持して reader の解放・再登録を起こさない。
-	// ここで再取得すると provider Desc が一瞬消え、消費側が登録し直すうえ Publisher Entry も期限切れ扱いになる。
-	// reinit の意味は「実効値を UPROPERTY 値へ戻す」ことなので、ResetEffectiveValues だけ行う。
+	// 同じキーで健全な Publisher Entry は保持し、除去された SimpleWorld Entry だけを取り直す。
+	// 実効値を UPROPERTY 値へ戻すのは reinit 時だけとし、通常の再取得では BP 上書きと風クロックを保持する。
 	// Cached* は GameThread（PreUpdate）からしか触らないので Get() での比較で足りる。
 	const bool bSameKey = !bTagChanged
 		&& CachedFamilyRoot.Get() == FamilyRoot
@@ -446,13 +673,36 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::PreUpdate(const UAnimInstance* InAn
 		const TSharedPtr<FKawaiiPhysicsSharedPublisherEntry> CurrentPublisherEntry = Helper->GetSharedPublisherEntry();
 		if (CurrentPublisherEntry.IsValid() && !CurrentPublisherEntry->IsExpired(PreUpdateFrame, ProviderMaxAgeFrames))
 		{
-			Helper->ResetEffectiveValues(
-				MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale));
+			if (bReinit)
+			{
+				Helper->ResetEffectiveValues(
+					MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale, &SharedWind));
+			}
+			if (Helper->NeedsSimpleWorldEntryReacquire())
+			{
+				const FKawaiiPhysicsSimpleWorldRegistryKey SimpleWorldKey =
+					FKawaiiPhysicsSimpleWorldRegistryKey::MakeSharedKey(FamilyRoot, SharedGroupTag);
+				const uint64 ExistingProviderID = CurrentPublisherEntry->GetProviderID();
+				const bool bOwnedByOther = (ExistingProviderID != 0 && ExistingProviderID != GetSourceID()
+						&& !CurrentPublisherEntry->IsExpired(PreUpdateFrame, ProviderMaxAgeFrames))
+					|| CurrentPublisherEntry->IsMarkedExpired();
+				const FKawaiiPhysicsSimpleWorldCollisionSettings& EffectiveSettings = Helper->GetEffectiveSimpleWorldSettings();
+				FKawaiiPhysicsSimpleWorldCollisionDesc Desc =
+					KawaiiPhysicsSimpleWorldCollision::BuildSimpleWorldCollisionDesc(EffectiveSettings);
+				Desc.bProviderDisabled = !(Helper->IsEffectiveEnabled() && EffectiveSettings.bEnabled);
+				const TSharedPtr<FKawaiiPhysicsSimpleWorldCollisionEntry> ReboundSimpleWorldEntry = bOwnedByOther
+					? Subsystem->FindSimpleWorldEntry(SimpleWorldKey)
+					: Subsystem->FindOrCreateSimpleWorldEntry(SimpleWorldKey, GetSourceID(), Desc,
+						TWeakObjectPtr<const USkeletalMeshComponent>(SkelComp), true);
+				// provider として取り直した Entry には FindOrCreate が Desc を載せているので、取り下げ責任を Helper へ渡す
+				Helper->SetSimpleWorldEntry(ReboundSimpleWorldEntry,
+				                            !bOwnedByOther && ReboundSimpleWorldEntry.IsValid());
+			}
 			return;
 		}
 	}
 
-	// Tag 変更・FamilyRoot / Subsystem / SkelComp の差し替え・期限切れ・publish 拒否・Entry 消失のいずれかなので取り直す
+	// Tag 変更・FamilyRoot / Subsystem / SkelComp の差し替え・Publisher Entry の期限切れ・再取得要求・消失のいずれかなので取り直す
 	Helper->ReleaseEntries();
 	CachedSubsystem = Subsystem;
 	CachedSkelComp = SkelComp;
@@ -473,7 +723,7 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::PreUpdate(const UAnimInstance* InAn
 	// 生存中の別 provider がいる間は SimpleWorld へ provider Desc を登録しない。
 	// 登録すると負け側の設定が BuildMergedDesc に混ざるため、参照だけ持って勝った時点で Helper::Update が SetDesc する。
 	// MarkExpired 済みの Entry を掴んだ場合（FindOrCreateSharedPublisherEntry の置き換えと競合した等）も publish が必ず拒否されるので、
-	// 同じく Desc を登録せず次フレームの再取得を待つ。
+	// 同じく Desc を登録せず待つ。健全な Publisher Entry なら次フレーム以降は SimpleWorld Entry だけを取り直す。
 	const FKawaiiPhysicsSimpleWorldRegistryKey SimpleWorldKey =
 		FKawaiiPhysicsSimpleWorldRegistryKey::MakeSharedKey(FamilyRoot, SharedGroupTag);
 	const uint64 ExistingProviderID = PublisherEntry->GetProviderID();
@@ -493,9 +743,12 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::PreUpdate(const UAnimInstance* InAn
 	{
 		if (bOwnedByOther)
 		{
-			// 勝ち側がまだ Entry を作っていないので、Publisher Entry だけ持って次フレームに取り直す
-			//（SimpleWorldEntry が null のままなので NeedsEntryReacquire() は true）
-			Helper->SetEntries(PublisherEntry, nullptr, TWeakObjectPtr<const USkeletalMeshComponent>(SkelComp));
+			// 勝ち側がまだ Entry を作っていないので、キーと Publisher Entry を保持して SimpleWorld Entry だけ再試行する
+			CachedFamilyRoot = FamilyRoot;
+			ResolvedTag = SharedGroupTag;
+			Helper->SetDebugTag(SharedGroupTag);
+			Helper->SetEntries(PublisherEntry, nullptr, TWeakObjectPtr<const USkeletalMeshComponent>(SkelComp),
+			                   /*bInProviderDescRegistered*/ false);
 		}
 		return;
 	}
@@ -503,9 +756,12 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::PreUpdate(const UAnimInstance* InAn
 	CachedFamilyRoot = FamilyRoot;
 	ResolvedTag = SharedGroupTag;
 	Helper->SetDebugTag(SharedGroupTag);
-	Helper->SetEntries(PublisherEntry, SimpleWorldEntry, TWeakObjectPtr<const USkeletalMeshComponent>(SkelComp));
+	// bOwnedByOther で無い経路は FindOrCreateSimpleWorldEntry（provider）が InitialDesc を登録済みなので、
+	// publish に負けたときに取り下げるよう Helper へ登録済みとして渡す
+	Helper->SetEntries(PublisherEntry, SimpleWorldEntry, TWeakObjectPtr<const USkeletalMeshComponent>(SkelComp),
+	                   !bOwnedByOther);
 	Helper->ResetEffectiveValues(
-		MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale));
+		MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale, &SharedWind));
 }
 
 void FAnimNode_KawaiiPhysicsSharedPublisher::Update_AnyThread(const FAnimationUpdateContext& Context)
@@ -513,8 +769,11 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::Update_AnyThread(const FAnimationUp
 	GetEvaluateGraphExposedInputs().Execute(Context);
 	Source.Update(Context);
 
+	FKawaiiPhysicsSharedPublishInputs Inputs =
+		MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale, &SharedWind);
+	Inputs.GameTimeSeconds = CachedWindGameTimeSeconds;
 	Helper->Update(
-		MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale),
+		Inputs,
 		SharedWind.RuntimeState,
 		Context.GetDeltaTime(),
 		PreUpdateFrame,
@@ -535,6 +794,7 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::ResetDynamics(ETeleportType InTelep
 	if (InTeleportType == ETeleportType::ResetPhysics)
 	{
 		SharedWind.ResetRuntimeState();
+		Helper->ResetWindClock();
 	}
 	else if (InTeleportType == ETeleportType::TeleportPhysics)
 	{
@@ -548,12 +808,82 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::ResetDynamics(ETeleportType InTelep
 void FAnimNode_KawaiiPhysicsSharedPublisher::GatherDebugData(FNodeDebugData& DebugData)
 {
 	DebugData.AddDebugItem(FString::Printf(
-		TEXT("%s(Tag: %s, Enabled: %d, Serial: %llu)"),
+		TEXT("%s(Tag: %s, Enabled: %d, PresetTag: %s, Serial: %llu)"),
 		*DebugData.GetNodeName(this),
 		*SharedGroupTag.ToString(),
 		bEnabled ? 1 : 0,
+		*WindPresetTag.ToString(),
 		static_cast<unsigned long long>(Helper->GetLastPublishSerial())));
 	Source.GatherDebugData(DebugData);
+}
+
+void FAnimNode_KawaiiPhysicsSharedPublisher::ApplySharedWindPreset()
+{
+	if (!IsInGameThread())
+	{
+		return;
+	}
+
+	CachedWindPresetDataAsset = WindPresetDataAsset;
+	CachedWindPresetTag = WindPresetTag;
+
+	if (!WindPresetDataAsset)
+	{
+		// プリセットを外したら authored 値へ戻す（UPROPERTY の契約）。RuntimeState（Time / 突風）は保つ
+		if (SharedWindBeforePreset.IsSet())
+		{
+			SharedWind.ApplyDynamicParams(SharedWindBeforePreset.GetValue());
+			SharedWindBeforePreset.Reset();
+		}
+#if !UE_BUILD_SHIPPING
+		bInvalidWindPresetWarningLogged = false;
+#endif
+		return;
+	}
+
+	FKawaiiProceduralWindDynamicParams Params;
+	if (UKawaiiPhysicsWindPresetDataAsset::ResolvePresetParamsByTag(WindPresetDataAsset, WindPresetTag, Params))
+	{
+		// 最初の適用の直前だけ authored 値を退避する（プリセット A → B の切り替えでは A 適用前の値を保つ）
+		if (!SharedWindBeforePreset.IsSet())
+		{
+			SharedWindBeforePreset = SharedWind.BuildDynamicParamsSnapshot();
+		}
+		Params.bOverrideIsEnabled = true;
+		Params.bIsEnabled = true;
+		Params.bOverrideTimeScale = true;
+		Params.TimeScale = 1.0f;
+		SharedWind.ApplyDynamicParams(Params);
+#if !UE_BUILD_SHIPPING
+		bInvalidWindPresetWarningLogged = false;
+#endif
+		return;
+	}
+
+	// Tag が引けなくなった場合もプリセット無しと同じ扱いにして authored 値へ戻す（適用済みの値が残り続けないように）
+	if (SharedWindBeforePreset.IsSet())
+	{
+		SharedWind.ApplyDynamicParams(SharedWindBeforePreset.GetValue());
+		SharedWindBeforePreset.Reset();
+	}
+
+#if !UE_BUILD_SHIPPING
+	if (!bInvalidWindPresetWarningLogged)
+	{
+		UE_LOG(LogKawaiiPhysics, Warning,
+		       TEXT("Kawaii Physics Shared Publisher failed to apply Wind Preset Tag '%s' from DataAsset '%s'."),
+		       *WindPresetTag.ToString(),
+		       *GetNameSafe(WindPresetDataAsset));
+		bInvalidWindPresetWarningLogged = true;
+	}
+#endif
+}
+
+void FAnimNode_KawaiiPhysicsSharedPublisher::ResetSharedWindPresetSnapshot()
+{
+	// SharedWind を外から authored 値で置き換えられた後なので、置き換え前の値で取った退避は捨てる
+	//（次の ApplySharedWindPreset が新しい authored 値を退避してからプリセットを適用し直す）
+	SharedWindBeforePreset.Reset();
 }
 
 void FAnimNode_KawaiiPhysicsSharedPublisher::RequestSharedPublisherReinit()

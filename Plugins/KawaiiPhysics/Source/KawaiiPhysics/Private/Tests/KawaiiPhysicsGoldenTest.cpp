@@ -3,6 +3,8 @@
 #if WITH_DEV_AUTOMATION_TESTS
 
 #include "Misc/AutomationTest.h"
+#include "Misc/CommandLine.h"
+#include "Misc/Parse.h"
 #include "KawaiiPhysicsTestHarness.h"
 
 namespace
@@ -70,6 +72,7 @@ namespace
 	};
 
 	// Collision: 12 bones
+	// Box 内部押し出しの変更（最小貫通面へ penetration + R）で更新（2026-09-11）
 	static const TArray<uint64> Golden_Collision = {
 		0x0000000000000000ULL, 0x0000000000000000ULL, 0x0000000000000000ULL,
 		0x0000000000000000ULL, 0x0000000000000000ULL, 0xc024000000000000ULL,
@@ -78,11 +81,11 @@ namespace
 		0xbff863480c9f1c6bULL, 0xc01f9c1da7f35dc7ULL, 0xc043148c8dd8be77ULL,
 		0xc001ef2fec265986ULL, 0xc02304b5789e6cc4ULL, 0xc04800935d0b9b3dULL,
 		0xc0019a2e27b8b835ULL, 0xc022d50e8fad31ceULL, 0xc04d0082592cd67aULL,
-		0xc00198673eda47beULL, 0xc025e99a3b32febeULL, 0xc050f89e5fc53ab5ULL,
-		0xc00197cc445bb224ULL, 0xc025ff67b9a80bdaULL, 0xc053789ce376bcd0ULL,
-		0xc0019962dbcaa52cULL, 0xc025fb85f07f91b6ULL, 0xc055f89cd7482abbULL,
-		0xc01233d1afdeb34eULL, 0xc02ecef4bcf578aeULL, 0xc05822de70f58ecdULL,
-		0xc011be6285ec98eaULL, 0xc02e6079cc4a1a18ULL, 0xc05aa2ad84393784ULL,
+		0xc00198673ec1e897ULL, 0xc025e99a3b32febeULL, 0xc050f89e5fc53ab0ULL,
+		0xc00197cc42c880beULL, 0xc025ff67b9a80bdaULL, 0xc053789ce376bcb4ULL,
+		0xc0019962ef72e999ULL, 0xc025fb85ef0e2783ULL, 0xc055f89cd7481e49ULL,
+		0x40002f84af5f1449ULL, 0xc02b56100e212587ULL, 0xc05822de70c35520ULL,
+		0x3ffcd8cf920b97caULL, 0xc02b0eb42ae5698eULL, 0xc05aa2a6c585900bULL,
 	};
 
 	uint64 DoubleToBits(const double Value)
@@ -108,6 +111,21 @@ namespace
 	bool CheckOrCapture(FAutomationTestBase& Test, const TCHAR* ScenarioName, const TArray<FVector>& Actual,
 	                    const TArray<uint64>& Expected)
 	{
+		// Optional diagnostics for comparing builds on the same machine. Keep the stored
+		// expectations and normal test result intact, including any existing mismatch.
+		if (FParse::Param(FCommandLine::Get(), TEXT("KawaiiCaptureGolden")))
+		{
+			for (int32 BoneIndex = 0; BoneIndex < Actual.Num(); ++BoneIndex)
+			{
+				for (int32 ComponentIndex = 0; ComponentIndex < 3; ++ComponentIndex)
+				{
+					Test.AddInfo(FString::Printf(TEXT("GOLDEN_ACTUAL scenario=%s bone=%d component=%d bits=0x%016llx"),
+						ScenarioName, BoneIndex, ComponentIndex,
+						static_cast<unsigned long long>(VectorComponentToBits(Actual[BoneIndex], ComponentIndex))));
+				}
+			}
+		}
+
 		const int32 ExpectedNum = Expected.Num();
 		const int32 ActualNum = Actual.Num() * 3;
 		if (ExpectedNum != ActualNum)

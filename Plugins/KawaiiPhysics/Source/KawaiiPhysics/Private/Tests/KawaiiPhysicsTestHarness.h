@@ -23,6 +23,12 @@ struct FKawaiiPhysicsTestAccessor
 {
 	FAnimNode_KawaiiPhysics Node;
 
+#if WITH_EDITOR
+	void SetMirrorTableCacheForPIE(bool bEnabled) { Node.bCacheMirrorTablesForPIE = bEnabled; }
+	void ApplyMirrorLimits(const FBoneContainer& RequiredBones) { Node.ApplyMirrorLimits(RequiredBones); }
+	const FKawaiiPhysicsMirrorTableCache* GetMirrorTableCache() const { return Node.CachedMirrorTables.Get(); }
+#endif
+
 	// ========================================================================
 	//  セットアップ
 	// ========================================================================
@@ -158,6 +164,60 @@ struct FKawaiiPhysicsTestAccessor
 	void SetGravityInSimSpace(const FVector& Gravity) { Node.GravityInSimSpace = Gravity; }
 	void SetSimpleExternalForceInSimSpace(const FVector& Force) { Node.SimpleExternalForceInSimSpace = Force; }
 	void SetSimulationSpace(EKawaiiPhysicsSimulationSpace Space) { Node.SimulationSpace = Space; }
+	/** テスト用のコンポーネント変換を評価中のワールド空間キャッシュへ設定する。 / Sets a test component transform in the evaluation world-space cache. */
+	void SetWorldSpaceTransformForTest(const FTransform& ComponentToWorld)
+	{
+		Node.CurrentEvalWorldSpaceCache.ComponentToTargetSpace = ComponentToWorld;
+		Node.CurrentEvalWorldSpaceCache.TargetSpaceToComponent = ComponentToWorld.Inverse();
+		Node.bHasCurrentEvalWorldSpaceCache = true;
+		Node.bHasCurrentEvalSimSpaceCache = false;
+	}
+
+	// コンポーネント空間の衝突テスト用に、評価時と同じワールド変換キャッシュを設定する。
+	void SetComponentSpaceCollisionTransform(const FTransform& ComponentTransform)
+	{
+		Node.SimulationSpace = EKawaiiPhysicsSimulationSpace::ComponentSpace;
+		Node.bHasCurrentEvalSimSpaceCache = false;
+		Node.CurrentEvalWorldSpaceCache.ComponentToTargetSpace = ComponentTransform;
+		Node.CurrentEvalWorldSpaceCache.TargetSpaceToComponent = ComponentTransform.Inverse();
+		Node.bHasCurrentEvalWorldSpaceCache = true;
+	}
+
+	// 読み取り経路の衝突テスト用に、任意のシミュレーション空間の評価時キャッシュを設定する。
+	void SetSimulationSpaceCollisionTransform(
+		EKawaiiPhysicsSimulationSpace Space, const FTransform& TargetToComponent)
+	{
+		Node.SimulationSpace = Space;
+		Node.CurrentEvalSimSpaceCache.TargetSpaceToComponent = TargetToComponent;
+		Node.CurrentEvalSimSpaceCache.ComponentToTargetSpace = TargetToComponent.Inverse();
+		Node.bHasCurrentEvalSimSpaceCache = true;
+	}
+
+	void SetSharedCollisionSourceSlot(const TSharedPtr<FKawaiiPhysicsSharedCollisionSourceSlot>& Slot)
+	{
+		Node.CachedSourceSlot = Slot;
+	}
+
+	void WriteSharedCollisionToSubsystem(FComponentSpacePoseContext& Output, const FTransform& ComponentTransform)
+	{
+		Node.WriteSharedCollisionToSubsystem(Output, ComponentTransform);
+	}
+
+	void SetSharedCollisionEntry(const TSharedPtr<FKawaiiPhysicsSharedCollisionEntry>& Entry)
+	{
+		Node.CachedSharedCollisionEntry = Entry;
+	}
+
+	void UpdateSharedCollisionLimits(FComponentSpacePoseContext& Output)
+	{
+		Node.UpdateSharedCollisionLimits(Output);
+	}
+
+	const TArray<FSphericalLimit>& GetSharedSphericalLimits() const
+	{
+		return Node.SharedSphericalLimits;
+	}
+
 	void SetUseLegacyGravity(bool bUse) { Node.bUseLegacyGravity = bUse; }
 	void SetSkelCompMove(const FVector& MoveVec, const FQuat& MoveRot = FQuat::Identity)
 	{
@@ -193,6 +253,8 @@ struct FKawaiiPhysicsTestAccessor
 		Node.SimpleWorldAutomationLocalEntry = Entry;
 		Node.bUseSimpleWorldCollision = true;
 		Node.bSimpleWorldCollisionInitialized = true;
+		Node.InitializedSimpleWorldSource = Node.SimpleWorldCollisionSource;
+		Node.InitializedSimpleWorldSharedTag = Node.SimpleWorldCollisionSharedTag;
 		Node.bSimpleWorldDescSent = false;
 	}
 
@@ -220,15 +282,93 @@ struct FKawaiiPhysicsTestAccessor
 		Node.SimpleWorldAutomationLocalEntry = Entry;
 	}
 
+	/** SimpleWorld 初期化に使う Subsystem を設定する / Sets the subsystem used for SimpleWorld initialization. */
+	void SetSimpleWorldSubsystem(UKawaiiPhysicsSharedCollisionSubsystem* Subsystem)
+	{
+		Node.CachedSharedCollisionSubsystem = Subsystem;
+	}
+
+	/** SimpleWorld 初期化済みかを返す / Returns whether SimpleWorld is initialized. */
+	bool IsSimpleWorldCollisionInitialized() const { return Node.bSimpleWorldCollisionInitialized; }
+
 	void InitializeSimpleWorldCollision()
 	{
 		Node.InitializeSimpleWorldCollision();
 	}
 
+	// Uses the exact registration/retry path called by EvaluateSkeletalControl_AnyThread.
+	void UpdateSharedCollisionRegistration() { Node.UpdateSharedCollisionRegistration(); }
+	TSharedPtr<FKawaiiPhysicsSharedCollisionEntry> GetSharedCollisionEntry() const
+	{
+		return Node.CachedSharedCollisionEntry;
+	}
+	TSharedPtr<FKawaiiPhysicsSharedCollisionSourceSlot> GetSharedCollisionSourceSlot() const
+	{
+		return Node.CachedSourceSlot;
+	}
+	bool IsSharedCollisionInitialized() const { return Node.bSharedCollisionInitialized; }
+	int32 GetSharedCollisionRetryCount() const { return Node.SharedCollisionInitRetryCount; }
+	bool HasSharedCollisionWarning() const { return Node.bSharedCollisionInitWarningLogged; }
+	void SetSharedCollisionRetryState(int32 RetryCount, bool bWarningLogged)
+	{
+		Node.SharedCollisionInitRetryCount = RetryCount;
+		Node.bSharedCollisionInitWarningLogged = bWarningLogged;
+	}
+
+	/**
+	 * SimpleWorld の reader キーを直接注入する（Shared Publisher 無しで Subsystem 経由の reader 経路へ向ける）。
+	 * Injects the SimpleWorld reader key directly, pointing the node at the subsystem reader path without a Shared Publisher.
+	 */
+	void SetSimpleWorldReaderKey(const FKawaiiPhysicsSimpleWorldRegistryKey& Key)
+	{
+		Node.SetSimpleWorldReaderKey(Key);
+		Node.bUseSimpleWorldCollision = true;
+	}
+
+	/**
+	 * InitializeSimpleWorldCollision が実処理に入った回数を返す（reader 再試行スロットルの検証用）。
+	 * Returns how many times InitializeSimpleWorldCollision entered its real work (used to verify the reader retry throttle).
+	 */
+	int32 GetNumSimpleWorldInitializeAttempts() const
+	{
+		return Node.NumSimpleWorldInitializeAttempts;
+	}
+
+	/**
+	 * 本番 Evaluate（EvaluateSkeletalControl_AnyThread の SimpleWorld ブロック）の初期化ゲート → 読み取り更新の順序を複製する。
+	 * bUseSimpleWorldCollision / CVar による全体無効化と TeleportPhysics の再収集要求は複製しない。
+	 * 条件を変えたら AnimNode_KawaiiPhysics.cpp 側と両方を直すこと。
+	 * Duplicates the production Evaluate order (initialize gate, then the read update) from the SimpleWorld block of
+	 * EvaluateSkeletalControl_AnyThread. The bUseSimpleWorldCollision / CVar master switch and the TeleportPhysics
+	 * regather request are not duplicated. Any condition change must be applied to AnimNode_KawaiiPhysics.cpp as well.
+	 */
+	void EvaluateSimpleWorldCollision(FComponentSpacePoseContext& Output)
+	{
+		const bool bShouldInitializeSimpleWorldCollision =
+			!Node.bSimpleWorldCollisionInitialized
+			&& (!Node.bSimpleWorldReaderMode
+				|| Node.SimpleWorldReaderRetryCount == 0
+				|| Node.ShouldRetrySimpleWorldReaderInitialize());
+		if (bShouldInitializeSimpleWorldCollision)
+		{
+			Node.InitializeSimpleWorldCollision();
+		}
+		if (Node.CachedSimpleWorldEntry.IsValid() || Node.bSimpleWorldReaderMode)
+		{
+			Node.UpdateSimpleWorldCollisionLimits(Output, bShouldInitializeSimpleWorldCollision);
+		}
+	}
+
 	void InjectSharedPublisherState(const FKawaiiPhysicsSharedPublisherState& State,
 	                                const TSharedPtr<FKawaiiPhysicsSimpleWorldCollisionEntry>& Entry,
-	                                uint64 ProviderID = 0xFFFF0001)
+	                                uint64 ProviderID = 0xFFFF0001,
+	                                const TSharedPtr<FKawaiiPhysicsSharedPublisherEntry>& PublisherEntry = nullptr)
 	{
+		if (PublisherEntry.IsValid())
+		{
+			PublisherEntry->PublishState(State, ProviderID, GFrameCounter, 60);
+		}
+
 		if (Entry.IsValid())
 		{
 			Entry->SetDesc(ProviderID, State.SimpleWorldDesc, GFrameCounter,
@@ -242,6 +382,8 @@ struct FKawaiiPhysicsTestAccessor
 		Node.CachedSimpleWorldEntry = Entry;
 		Node.bUseSimpleWorldCollision = true;
 		Node.bSimpleWorldCollisionInitialized = Entry.IsValid();
+		Node.InitializedSimpleWorldSource = Node.SimpleWorldCollisionSource;
+		Node.InitializedSimpleWorldSharedTag = Node.SimpleWorldCollisionSharedTag;
 		Node.bSimpleWorldDescSent = false;
 
 		if (Entry.IsValid())
@@ -250,6 +392,57 @@ struct FKawaiiPhysicsTestAccessor
 				reinterpret_cast<uint64>(&Node),
 				Node.CachedSimpleWorldCollisionSkelComp,
 				GFrameCounter);
+		}
+
+		if (PublisherEntry.IsValid())
+		{
+			for (int32 Index = 0; Index < Node.ExternalForces.Num(); ++Index)
+			{
+				FKawaiiPhysics_ExternalForce_ProceduralWind* Wind = GetMutableProceduralWind(Index);
+				if (Wind && Wind->WindSource != EKawaiiPhysicsProceduralWindSource::Local)
+				{
+					BindSharedWindEntry(*Wind, PublisherEntry);
+				}
+			}
+		}
+	}
+
+	void InjectSharedWindEntry(int32 ExternalForceIndex,
+	                           const TSharedPtr<FKawaiiPhysicsSharedPublisherEntry>& PublisherEntry)
+	{
+		FKawaiiPhysics_ExternalForce_ProceduralWind* Wind = GetMutableProceduralWind(ExternalForceIndex);
+		if (!Wind)
+		{
+			return;
+		}
+
+		BindSharedWindEntry(*Wind, PublisherEntry);
+	}
+
+	/**
+	 * ProceduralWind の共有風 Entry を Worker の解決結果と同じ形で束ねる（Entry / ResolvedSource / Serial / 解決 Tag）。
+	 * Binds the shared wind Entry on a ProceduralWind exactly as the worker-side resolve does (entry, resolved source, serial, resolved tag).
+	 */
+	static void BindSharedWindEntry(FKawaiiPhysics_ExternalForce_ProceduralWind& Wind,
+	                                const TSharedPtr<FKawaiiPhysicsSharedPublisherEntry>& PublisherEntry)
+	{
+		Wind.EnsureRuntimeState();
+		Wind.RuntimeState->SharedPublisherEntry = PublisherEntry;
+		Wind.RuntimeState->ResolvedSource = PublisherEntry.IsValid()
+			? EKawaiiPhysicsProceduralWindSource::Shared
+			: EKawaiiPhysicsProceduralWindSource::Local;
+		Wind.RuntimeState->LastAppliedSharedSerial = 0;
+		Wind.RuntimeState->ResolvedSharedTag = PublisherEntry.IsValid() ? Wind.SharedWindTag : FGameplayTag();
+	}
+
+	static void PublishSharedPublisherState(
+		const TSharedPtr<FKawaiiPhysicsSharedPublisherEntry>& PublisherEntry,
+		const FKawaiiPhysicsSharedPublisherState& State,
+		uint64 ProviderID = 0xFFFF0001)
+	{
+		if (PublisherEntry.IsValid())
+		{
+			PublisherEntry->PublishState(State, ProviderID, GFrameCounter, 60);
 		}
 	}
 
@@ -682,6 +875,9 @@ struct FKawaiiPhysicsTestAccessor
 		Node.bInSubstep = true;
 	}
 
+	// WarmUp() のループ中と同じ状態にする（外力を直接呼ぶテストで warm-up 抑制を再現する）。
+	void SetWarmingUpForTest(bool bWarmingUp) { Node.bIsWarmingUp = bWarmingUp; }
+
 	// ========================================================================
 	//  アクセサ
 	// ========================================================================
@@ -690,6 +886,19 @@ struct FKawaiiPhysicsTestAccessor
 	FKawaiiPhysicsModifyBone& Bone(int32 Index) { return Node.ModifyBones[Index]; }
 	const FKawaiiPhysicsModifyBone& Bone(int32 Index) const { return Node.ModifyBones[Index]; }
 	FVector TipLocation() const { return Node.ModifyBones.Last().Location; }
+
+	FKawaiiPhysics_ExternalForce_ProceduralWind* GetMutableProceduralWind(int32 ExternalForceIndex)
+	{
+		if (!Node.ExternalForces.IsValidIndex(ExternalForceIndex) ||
+			!Node.ExternalForces[ExternalForceIndex].IsValid() ||
+			Node.ExternalForces[ExternalForceIndex].GetScriptStruct() !=
+			FKawaiiPhysics_ExternalForce_ProceduralWind::StaticStruct())
+		{
+			return nullptr;
+		}
+
+		return Node.ExternalForces[ExternalForceIndex].GetMutablePtr<FKawaiiPhysics_ExternalForce_ProceduralWind>();
+	}
 
 	/** 全ボーン位置が有限（NaN/Inf 無し）か */
 	bool AllFinite() const
