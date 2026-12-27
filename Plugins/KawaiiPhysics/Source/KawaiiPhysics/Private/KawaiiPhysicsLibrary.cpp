@@ -1,4 +1,4 @@
-// Copyright 2019-2026 pafuhana1213. All Rights Reserved.
+﻿// Copyright 2019-2026 pafuhana1213. All Rights Reserved.
 
 #include "KawaiiPhysicsLibrary.h"
 
@@ -17,19 +17,146 @@
 #include "GameFramework/Actor.h"
 #include "HAL/IConsoleManager.h"
 #include "KawaiiPhysics.h"
+#include "KawaiiPhysicsPropertyCompare.h"
+#include "KawaiiPhysicsRuntimeInfoTypes.h"
 #include "KawaiiPhysicsSharedCollisionSubsystem.h"
 #include "KawaiiPhysicsWindPresetDataAsset.h"
 #include "UObject/ScriptInterface.h"
 #include "UObject/UObjectIterator.h"
 #include "AnimNode_KawaiiPhysicsInternal.h"
 
+#include <atomic>
+
 #include UE_INLINE_GENERATED_CPP_BY_NAME(KawaiiPhysicsLibrary)
 
 DEFINE_LOG_CATEGORY_STATIC(LogKawaiiPhysicsLibrary, Verbose, All);
 
-namespace
+// AnimNode_KawaiiPhysics.cpp で定義
+extern TAutoConsoleVariable<int32> CVarSimpleWorldCollisionEnable;
+
+namespace KawaiiPhysicsLibraryPrivate
 {
-	const TSet<FName>& GetNodeModifyBonesReinitPropertyNames()
+	static std::atomic<bool> bInvalidGustDurationWarningLogged{false};
+
+	static bool IsValidGustDuration(const float Duration, const TCHAR* FunctionName)
+	{
+		if (FMath::IsFinite(Duration) && Duration > 0.0f)
+		{
+			return true;
+		}
+		if (!bInvalidGustDurationWarningLogged.exchange(true))
+		{
+			UE_LOG(LogKawaiiPhysicsLibrary, Warning, TEXT("%s: Invalid gust Duration (%g); gust was not started."),
+				FunctionName, Duration);
+		}
+		return false;
+	}
+
+	// AnimNode_KawaiiPhysicsCollision.cpp の AdjustBySphereCollision は無効設定と半径 0 以下をスキップする。
+	static bool IsRuntimeLimitEnabled(const FSphericalLimit& Limit, bool bSourceEnabled)
+	{
+		return bSourceEnabled && Limit.bEnable && Limit.Radius > 0.0f;
+	}
+
+	// AnimNode_KawaiiPhysicsCollision.cpp の AdjustByCapsuleCollision は無効設定、半径または長さ 0 以下をスキップする。
+	static bool IsRuntimeLimitEnabled(const FCapsuleLimit& Limit, bool bSourceEnabled)
+	{
+		return bSourceEnabled && Limit.bEnable && Limit.Radius > 0.0f && Limit.Length > 0.0f;
+	}
+
+	// AnimNode_KawaiiPhysicsCollision.cpp の AdjustByTaperedCapsuleCollision は無効設定と両端の半径が 0 以下の形状をスキップする。
+	static bool IsRuntimeLimitEnabled(const FTaperedCapsuleLimit& Limit, bool bSourceEnabled)
+	{
+		return bSourceEnabled && Limit.bEnable && (Limit.Radius0 > 0.0f || Limit.Radius1 > 0.0f);
+	}
+
+	// AnimNode_KawaiiPhysicsCollision.cpp の AdjustByBoxCollision と AdjustByPlanarCollision は無効設定だけをスキップする。
+	static bool IsRuntimeLimitEnabled(const FCollisionLimitBase& Limit, bool bSourceEnabled)
+	{
+		return bSourceEnabled && Limit.bEnable;
+	}
+
+	static void SetRuntimeLimitShape(const FSphericalLimit& Limit, const FTransform&,
+	                          float SizeScale, FKawaiiPhysicsRuntimeLimitInfo& OutInfo)
+	{
+		OutInfo.LimitType = ECollisionLimitType::Spherical;
+		OutInfo.Radius0 = Limit.Radius * SizeScale;
+		OutInfo.Radius1 = OutInfo.Radius0;
+		OutInfo.bInnerSphere = Limit.LimitType == ESphericalLimitType::Inner;
+	}
+
+	static void SetRuntimeLimitShape(const FCapsuleLimit& Limit, const FTransform& SimulationToComponent,
+	                          float SizeScale, FKawaiiPhysicsRuntimeLimitInfo& OutInfo)
+	{
+		OutInfo.LimitType = ECollisionLimitType::Capsule;
+		const FVector HalfAxis = Limit.Rotation.GetAxisZ() * Limit.Length * 0.5f;
+		OutInfo.Start = SimulationToComponent.TransformPosition(Limit.Location + HalfAxis);
+		OutInfo.End = SimulationToComponent.TransformPosition(Limit.Location - HalfAxis);
+		OutInfo.Radius0 = Limit.Radius * SizeScale;
+		OutInfo.Radius1 = OutInfo.Radius0;
+	}
+
+	static void SetRuntimeLimitShape(const FTaperedCapsuleLimit& Limit, const FTransform& SimulationToComponent,
+	                          float SizeScale, FKawaiiPhysicsRuntimeLimitInfo& OutInfo)
+	{
+		OutInfo.LimitType = ECollisionLimitType::TaperedCapsule;
+		if (Limit.UsesSphereFallback())
+		{
+			OutInfo.Start = SimulationToComponent.TransformPosition(Limit.GetFallbackSphereCenter());
+			OutInfo.End = OutInfo.Start;
+			OutInfo.Radius0 = Limit.GetFallbackSphereRadius() * SizeScale;
+			OutInfo.Radius1 = OutInfo.Radius0;
+		}
+		else
+		{
+			const FVector HalfAxis = Limit.Rotation.GetAxisZ() * Limit.GetEffectiveLength() * 0.5f;
+			OutInfo.Start = SimulationToComponent.TransformPosition(Limit.Location + HalfAxis);
+			OutInfo.End = SimulationToComponent.TransformPosition(Limit.Location - HalfAxis);
+			OutInfo.Radius0 = Limit.GetClampedRadius0() * SizeScale;
+			OutInfo.Radius1 = Limit.GetClampedRadius1() * SizeScale;
+		}
+	}
+
+	static void SetRuntimeLimitShape(const FBoxLimit& Limit, const FTransform&,
+	                          float SizeScale, FKawaiiPhysicsRuntimeLimitInfo& OutInfo)
+	{
+		OutInfo.LimitType = ECollisionLimitType::Box;
+		OutInfo.Extent = Limit.GetClampedExtent() * SizeScale;
+	}
+
+	static void SetRuntimeLimitShape(const FPlanarLimit& Limit, const FTransform& SimulationToComponent,
+	                          float, FKawaiiPhysicsRuntimeLimitInfo& OutInfo)
+	{
+		OutInfo.LimitType = ECollisionLimitType::Planar;
+		OutInfo.PlaneNormal = SimulationToComponent.TransformVectorNoScale(Limit.Rotation.GetUpVector()).GetSafeNormal();
+	}
+
+	template <typename LimitType>
+	static void AppendRuntimeLimits(const TArray<LimitType>& Limits, const TCHAR* SourceArrayName,
+	                         const FTransform& SimulationToComponent, float SizeScale,
+	                         TArray<FKawaiiPhysicsRuntimeLimitInfo>& OutLimits,
+	                         ECollisionSourceType SourceOverride = ECollisionSourceType::AnimNode,
+	                         bool bSourceEnabled = true)
+	{
+		const bool bOverrideSource = SourceOverride != ECollisionSourceType::AnimNode;
+		for (int32 SourceIndex = 0; SourceIndex < Limits.Num(); ++SourceIndex)
+		{
+			const LimitType& Limit = Limits[SourceIndex];
+			FKawaiiPhysicsRuntimeLimitInfo& Info = OutLimits.AddDefaulted_GetRef();
+			Info.SourceType = bOverrideSource ? SourceOverride : Limit.SourceType;
+			Info.SourceArrayName = FName(SourceArrayName);
+			Info.SourceIndex = SourceIndex;
+			Info.DrivingBone = bOverrideSource ? NAME_None : Limit.DrivingBone.BoneName;
+			Info.bEnabled = IsRuntimeLimitEnabled(Limit, bSourceEnabled);
+			Info.Location = SimulationToComponent.TransformPosition(Limit.Location);
+			Info.Rotation = SimulationToComponent.TransformRotation(Limit.Rotation);
+			Info.Start = Info.Location;
+			Info.End = Info.Location;
+			SetRuntimeLimitShape(Limit, SimulationToComponent, SizeScale, Info);
+		}
+	}
+
+	static const TSet<FName>& GetNodeModifyBonesReinitPropertyNames()
 	{
 		static const TSet<FName> Names = {
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, RootBone),
@@ -37,22 +164,153 @@ namespace
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, AdditionalRootBones),
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, DummyBoneLength),
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, BoneSubdivisionCount),
-			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, bBoneSubdivisionCollisionOnly),
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, bBoneSubdivisionDensifyByRadius),
+			// 末端ダミーの初期位置と、そこから作る自動拘束の長さ・bridge ダミーの要否に効く
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, BoneForwardAxis),
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, RadiusCurveData),
-			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, LimitsDataAsset),
-			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, PhysicsAssetForLimits),
-			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, MirrorDataTableForLimits),
-			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, bSkipMirroredBoneWithExistingCollision),
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, BoneConstraintSubdivisionCount),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, bAutoAddChildDummyBoneConstraint),
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, BoneConstraints),
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, BoneConstraintsDataAsset),
 		};
 		return Names;
 	}
 
-	const TSet<FName>& GetNodeSharedCollisionReinitPropertyNames()
+	// FBoneReference を含むが ModifyBones の作り直しは要らないプロパティ。値を変えたらボーン参照だけ初期化し直す
+	// (RootBone など ModifyBones を作り直すものは RequestModifyBonesReinit がボーン参照の初期化も要求する)
+	static const TSet<FName>& GetNodeBoneReferencesReinitPropertyNames()
+	{
+		static const TSet<FName> Names = {
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, SimulationBaseBone),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, SphericalLimits),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, CapsuleLimits),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, TaperedCapsuleLimits),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, BoxLimits),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, PlanarLimits),
+		};
+		return Names;
+	}
+
+	// データアセット由来のコリジョン・拘束（LimitsDataAsset / PhysicsAsset / Mirror / BoneConstraintsDataAsset）を
+	// 作り直す必要があるプロパティ。ノードのコリジョン配列は Mirror の元になるので含める
+	static const TSet<FName>& GetNodeLimitAssetsReapplyPropertyNames()
+	{
+		static const TSet<FName> Names = {
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, LimitsDataAsset),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, PhysicsAssetForLimits),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, MirrorDataTableForLimits),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, bSkipMirroredBoneWithExistingCollision),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, BoneConstraintsDataAsset),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, SphericalLimits),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, CapsuleLimits),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, TaperedCapsuleLimits),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, BoxLimits),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, PlanarLimits),
+		};
+		return Names;
+	}
+
+	// SyncBone の中で、実行時に書き込まれるキャッシュ（設定ではない）。同じ設定かどうかの比較から外す
+	static const TSet<FName>& GetSyncBoneRuntimeCachePropertyNames()
+	{
+		static const TSet<FName> Names = {
+			GET_MEMBER_NAME_CHECKED(FKawaiiPhysicsSyncBone, InitialPoseLocation),
+			GET_MEMBER_NAME_CHECKED(FKawaiiPhysicsSyncTarget, ScaleByLengthRateCurve),
+			GET_MEMBER_NAME_CHECKED(FKawaiiPhysicsSyncTarget, LengthRateFromSyncTargetRoot),
+			GET_MEMBER_NAME_CHECKED(FKawaiiPhysicsSyncTarget, ModifyBoneIndex),
+			GET_MEMBER_NAME_CHECKED(FKawaiiPhysicsSyncTargetRoot, ChildTargets),
+#if WITH_EDITORONLY_DATA
+			GET_MEMBER_NAME_CHECKED(FKawaiiPhysicsSyncBone, DeltaDistance),
+			GET_MEMBER_NAME_CHECKED(FKawaiiPhysicsSyncBone, ScaledDeltaDistance),
+			GET_MEMBER_NAME_CHECKED(FKawaiiPhysicsSyncTarget, IsShowPreviewBone),
+			GET_MEMBER_NAME_CHECKED(FKawaiiPhysicsSyncTarget, PreviewBone),
+			GET_MEMBER_NAME_CHECKED(FKawaiiPhysicsSyncTarget, TranslationBySyncBone),
+#endif
+		};
+		return Names;
+	}
+
+	// コリジョンの中で、評価のたびにノードが書き込む欄（設定ではない）。同じ設定かどうかの比較から外す
+	static const TSet<FName>& GetCollisionLimitRuntimePropertyNames()
+	{
+		static const TSet<FName> Names = {
+			GET_MEMBER_NAME_CHECKED(FCollisionLimitBase, Location),
+			GET_MEMBER_NAME_CHECKED(FCollisionLimitBase, Rotation),
+			GET_MEMBER_NAME_CHECKED(FCollisionLimitBase, bEnable),
+			GET_MEMBER_NAME_CHECKED(FPlanarLimit, Plane),
+#if WITH_EDITORONLY_DATA
+			GET_MEMBER_NAME_CHECKED(FCollisionLimitBase, Guid),
+			GET_MEMBER_NAME_CHECKED(FCollisionLimitBase, Type),
+#endif
+		};
+		return Names;
+	}
+
+	// 比較から外す実行時の欄。対象外の構造体は nullptr
+	static const TSet<FName>* GetRuntimeOnlyPropertyNames(const UScriptStruct* Struct)
+	{
+		if (!Struct)
+		{
+			return nullptr;
+		}
+		if (Struct->IsChildOf(FKawaiiPhysicsSyncBone::StaticStruct()) ||
+			Struct->IsChildOf(FKawaiiPhysicsSyncTarget::StaticStruct()))
+		{
+			return &GetSyncBoneRuntimeCachePropertyNames();
+		}
+		if (Struct->IsChildOf(FCollisionLimitBase::StaticStruct()))
+		{
+			return &GetCollisionLimitRuntimePropertyNames();
+		}
+		return nullptr;
+	}
+
+	// 設定として同じか。SyncBone の実行時のキャッシュやコリジョンの Location などは UPROPERTY なので、比較から外さないと、
+	// 設定だけを組み立てた同じ値を毎フレーム渡したときに毎回「変更あり」になり、作り直し（SyncBone は物理状態のリセット、
+	// コリジョンはボーン参照の初期化とアセット由来のコリジョンの作り直し）が毎フレーム走る
+	static bool AreSettingsIdentical(const FProperty* Property, const void* A, const void* B)
+	{
+		if (const FArrayProperty* ArrayProperty = CastField<FArrayProperty>(Property))
+		{
+			FScriptArrayHelper ArrayA(ArrayProperty, A);
+			FScriptArrayHelper ArrayB(ArrayProperty, B);
+			if (ArrayA.Num() != ArrayB.Num())
+			{
+				return false;
+			}
+			for (int32 Index = 0; Index < ArrayA.Num(); ++Index)
+			{
+				if (!AreSettingsIdentical(ArrayProperty->Inner, ArrayA.GetRawPtr(Index), ArrayB.GetRawPtr(Index)))
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+		const FStructProperty* StructProperty = CastField<FStructProperty>(Property);
+		if (const TSet<FName>* RuntimeOnlyNames = StructProperty ? GetRuntimeOnlyPropertyNames(StructProperty->Struct) : nullptr)
+		{
+			for (TFieldIterator<FProperty> It(StructProperty->Struct); It; ++It)
+			{
+				if (RuntimeOnlyNames->Contains(It->GetFName()) || KawaiiPhysicsPropertyComparePrivate::IsCurveKeyHandleMapProperty(**It))
+				{
+					continue;
+				}
+				for (int32 ArrayIndex = 0; ArrayIndex < It->ArrayDim; ++ArrayIndex)
+				{
+					if (!AreSettingsIdentical(*It, It->ContainerPtrToValuePtr<void>(A, ArrayIndex),
+					                          It->ContainerPtrToValuePtr<void>(B, ArrayIndex)))
+					{
+						return false;
+					}
+				}
+			}
+			return true;
+		}
+		return KawaiiPhysicsPropertyComparePrivate::ArePropertyValuesIdentical(Property, A, B, PPF_None);
+	}
+
+	static const TSet<FName>& GetNodeSharedCollisionReinitPropertyNames()
 	{
 		static const TSet<FName> Names = {
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, bSharedCollisionSource),
@@ -69,7 +327,7 @@ namespace
 	// 同じDesc差分検知でコリジョンチャンネルへ追従するため対象外。
 	// Source / SharedTag はキー種別が変わるため Desc 差分では追従できず、Entry の取り直しが必要。
 	// 有効/無効の切り替えのみEntryの取得・解放が必要なため対象に含める。
-	const TSet<FName>& GetNodeSimpleWorldCollisionReinitPropertyNames()
+	static const TSet<FName>& GetNodeSimpleWorldCollisionReinitPropertyNames()
 	{
 		static const TSet<FName> Names = {
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, bUseSimpleWorldCollision),
@@ -79,15 +337,15 @@ namespace
 		return Names;
 	}
 
-	bool IsDeniedRuntimeNodePropertyName(FName PropertyName)
+	static bool IsDeniedRuntimeNodePropertyName(FName PropertyName)
 	{
 		return PropertyName == GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, ExternalForces) ||
 			PropertyName == GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, CustomExternalForces);
 	}
 
-	bool PropertyValueHasLiveObjectReference(const FProperty* Property, const void* ValuePtr);
+	static bool PropertyValueHasLiveObjectReference(const FProperty* Property, const void* ValuePtr);
 
-	bool StructMemoryHasLiveObjectReference(const UScriptStruct* Struct, const void* StructMemory)
+	static bool StructMemoryHasLiveObjectReference(const UScriptStruct* Struct, const void* StructMemory)
 	{
 		if (!Struct || !StructMemory)
 		{
@@ -115,7 +373,7 @@ namespace
 		return false;
 	}
 
-	bool PropertyValueHasLiveObjectReference(const FProperty* Property, const void* ValuePtr)
+	static bool PropertyValueHasLiveObjectReference(const FProperty* Property, const void* ValuePtr)
 	{
 		if (!Property || !ValuePtr)
 		{
@@ -208,7 +466,7 @@ namespace
 	}
 
 	// InstancedStructがProceduralWindであれば可変ポインタを返す（型不一致・無効ならnullptr）
-	FKawaiiPhysics_ExternalForce_ProceduralWind* GetMutableProceduralWind(FInstancedStruct& InstancedStruct)
+	static FKawaiiPhysics_ExternalForce_ProceduralWind* GetMutableProceduralWind(FInstancedStruct& InstancedStruct)
 	{
 		if (!InstancedStruct.IsValid() ||
 			InstancedStruct.GetScriptStruct() != FKawaiiPhysics_ExternalForce_ProceduralWind::StaticStruct())
@@ -220,14 +478,14 @@ namespace
 	}
 
 	// 動的パラメータ更新も同様にMutex経由でキューイングする
-	bool QueueProceduralWindParams(FKawaiiPhysics_ExternalForce_ProceduralWind& ProceduralWind,
+	static bool QueueProceduralWindParams(FKawaiiPhysics_ExternalForce_ProceduralWind& ProceduralWind,
 	                               const FKawaiiProceduralWindDynamicParams& Params)
 	{
 		ProceduralWind.RequestDynamicParams(Params);
 		return true;
 	}
 
-	TSharedPtr<FKawaiiPhysicsSharedPublisherEntry> ResolveLiveSharedPublisherEntry(
+	static TSharedPtr<FKawaiiPhysicsSharedPublisherEntry> ResolveLiveSharedPublisherEntry(
 		AActor* Actor,
 		const FGameplayTag SharedGroupTag)
 	{
@@ -260,7 +518,7 @@ namespace
 	}
 
 	// 検証済み前提の単一ノードキュー。公開 API は必ず CanQueueTransientExternalForce を通した後にこれを呼ぶ
-	bool QueueTransientExternalForceToNodeUnchecked(FAnimNode_KawaiiPhysics& Node,
+	static bool QueueTransientExternalForceToNodeUnchecked(FAnimNode_KawaiiPhysics& Node,
 	                                                const FInstancedStruct& ExternalForce,
 	                                                const float LifetimeSeconds,
 	                                                const int64 HandleId)
@@ -271,7 +529,7 @@ namespace
 	}
 
 #if !UE_BUILD_SHIPPING
-	void DumpKawaiiPhysicsNodes()
+	static void DumpKawaiiPhysicsNodes()
 	{
 		if (!IsInGameThread())
 		{
@@ -336,7 +594,14 @@ namespace
 		TEXT("Dump runtime KawaiiPhysics nodes in all valid skeletal mesh components."),
 		FConsoleCommandDelegate::CreateStatic(&DumpKawaiiPhysicsNodes));
 #endif
+} // namespace KawaiiPhysicsLibraryPrivate
+
+#if WITH_DEV_AUTOMATION_TESTS
+void KawaiiPhysics::ResetInvalidGustDurationWarningForTests()
+{
+	KawaiiPhysicsLibraryPrivate::bInvalidGustDurationWarningLogged.store(false);
 }
+#endif
 
 KawaiiPhysics::FWindGustEnvelope KawaiiPhysics::ResolveWindGustEnvelope(const float Duration, const float RiseTime,
                                                                         const float DecayTime)
@@ -406,7 +671,7 @@ float KawaiiPhysics::EvaluateEnvelopeAlpha01(const float RiseTime, const float H
 
 bool KawaiiPhysics::StructInstanceHasLiveObjectReference(const UScriptStruct* Struct, const void* StructMemory)
 {
-	return StructMemoryHasLiveObjectReference(Struct, StructMemory);
+	return KawaiiPhysicsLibraryPrivate::StructMemoryHasLiveObjectReference(Struct, StructMemory);
 }
 
 bool UKawaiiPhysicsLibrary::BuildSettingsMultiplierStartRequest(const FKawaiiPhysicsSettingsMultiplier& Scale,
@@ -439,6 +704,90 @@ bool UKawaiiPhysicsLibrary::BuildSettingsMultiplierStartRequest(const FKawaiiPhy
 	OutRequest.HoldTime = Envelope.HoldTime;
 	OutRequest.DecayTime = Envelope.DecayTime;
 	return true;
+}
+
+void KawaiiPhysics::BuildRuntimeNodeInfo(const FAnimNode_KawaiiPhysics& Node, FKawaiiPhysicsRuntimeNodeInfo& OutInfo)
+{
+	OutInfo = FKawaiiPhysicsRuntimeNodeInfo();
+
+	bool bEvaluated = false;
+	const FTransform SimulationToComponent = Node.GetSimulationSpace2ComponentSpace(bEvaluated);
+	const FVector Scale = SimulationToComponent.GetScale3D().GetAbs();
+	const float SizeScale = Scale.GetMax();
+	OutInfo.SimulationToComponent = SimulationToComponent;
+	OutInfo.bEvaluated = bEvaluated;
+	OutInfo.bNonUniformScale = !FMath::IsNearlyEqual(Scale.X, Scale.Y, 1e-3f) ||
+		!FMath::IsNearlyEqual(Scale.X, Scale.Z, 1e-3f);
+	OutInfo.SimulationSpace = Node.SimulationSpace;
+	OutInfo.RootBone = Node.RootBone.BoneName;
+	OutInfo.Tag = Node.KawaiiPhysicsTag;
+	OutInfo.ConvexFallbackShape = Node.SimpleWorldCollisionConvexFallbackShape;
+	OutInfo.NumConvexLimits = Node.GetSimpleWorldConvexLimits().Num();
+
+	OutInfo.Bones.Reserve(Node.ModifyBones.Num());
+	for (int32 BoneIndex = 0; BoneIndex < Node.ModifyBones.Num(); ++BoneIndex)
+	{
+		const FKawaiiPhysicsModifyBone& Bone = Node.ModifyBones[BoneIndex];
+		FKawaiiPhysicsRuntimeBoneInfo& Info = OutInfo.Bones.AddDefaulted_GetRef();
+		Info.Index = BoneIndex;
+		Info.ParentIndex = Bone.ParentIndex;
+		Info.BoneName = Bone.bDummy ? NAME_None : Bone.BoneRef.BoneName;
+		Info.DummyType = Bone.bBridgeDummy ? EKawaiiPhysicsDummyBoneType::Bridge :
+			Bone.bInterBoneDummy ? EKawaiiPhysicsDummyBoneType::InterBone :
+			Bone.bDummy ? EKawaiiPhysicsDummyBoneType::Tip : EKawaiiPhysicsDummyBoneType::None;
+		Info.Location = SimulationToComponent.TransformPosition(Bone.Location);
+		Info.PoseLocation = SimulationToComponent.TransformPosition(Bone.PoseLocation);
+		Info.Radius = Bone.PhysicsSettings.Radius * SizeScale;
+		Info.LengthRateFromRoot = Bone.LengthRateFromRoot;
+		Info.bSkipSimulate = Bone.bSkipSimulate;
+	}
+
+	// AnimNode_KawaiiPhysicsSimulation.cpp の SimulateOnce は共有ソース側と共有利用無効時に Shared 配列を使わない。
+	const bool bUseSharedLimits = Node.bUseSharedCollision && !Node.bSharedCollisionSource;
+	// AnimNode_KawaiiPhysicsSimulation.cpp の SimulateOnce は設定または全体 CVar が無効なら SimpleWorld 配列を使わない。
+	const bool bUseSimpleWorldLimits = Node.bUseSimpleWorldCollision && CVarSimpleWorldCollisionEnable.GetValueOnAnyThread();
+
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.SphericalLimits, TEXT("SphericalLimits"), SimulationToComponent, SizeScale, OutInfo.Limits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.CapsuleLimits, TEXT("CapsuleLimits"), SimulationToComponent, SizeScale, OutInfo.Limits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.TaperedCapsuleLimits, TEXT("TaperedCapsuleLimits"), SimulationToComponent, SizeScale, OutInfo.Limits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.BoxLimits, TEXT("BoxLimits"), SimulationToComponent, SizeScale, OutInfo.Limits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.PlanarLimits, TEXT("PlanarLimits"), SimulationToComponent, SizeScale, OutInfo.Limits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.SphericalLimitsData, TEXT("SphericalLimitsData"), SimulationToComponent, SizeScale, OutInfo.Limits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.CapsuleLimitsData, TEXT("CapsuleLimitsData"), SimulationToComponent, SizeScale, OutInfo.Limits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.TaperedCapsuleLimitsData, TEXT("TaperedCapsuleLimitsData"), SimulationToComponent, SizeScale, OutInfo.Limits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.BoxLimitsData, TEXT("BoxLimitsData"), SimulationToComponent, SizeScale, OutInfo.Limits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.PlanarLimitsData, TEXT("PlanarLimitsData"), SimulationToComponent, SizeScale, OutInfo.Limits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.GetSharedSphericalLimits(), TEXT("SharedSphericalLimits"), SimulationToComponent, SizeScale, OutInfo.Limits, ECollisionSourceType::Shared, bUseSharedLimits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.GetSharedCapsuleLimits(), TEXT("SharedCapsuleLimits"), SimulationToComponent, SizeScale, OutInfo.Limits, ECollisionSourceType::Shared, bUseSharedLimits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.GetSharedTaperedCapsuleLimits(), TEXT("SharedTaperedCapsuleLimits"), SimulationToComponent, SizeScale, OutInfo.Limits, ECollisionSourceType::Shared, bUseSharedLimits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.GetSharedBoxLimits(), TEXT("SharedBoxLimits"), SimulationToComponent, SizeScale, OutInfo.Limits, ECollisionSourceType::Shared, bUseSharedLimits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.GetSharedPlanarLimits(), TEXT("SharedPlanarLimits"), SimulationToComponent, SizeScale, OutInfo.Limits, ECollisionSourceType::Shared, bUseSharedLimits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.GetSimpleWorldSphericalLimits(), TEXT("SimpleWorldSphericalLimits"), SimulationToComponent, SizeScale, OutInfo.Limits, ECollisionSourceType::SimpleWorld, bUseSimpleWorldLimits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.GetSimpleWorldCapsuleLimits(), TEXT("SimpleWorldCapsuleLimits"), SimulationToComponent, SizeScale, OutInfo.Limits, ECollisionSourceType::SimpleWorld, bUseSimpleWorldLimits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.GetSimpleWorldTaperedCapsuleLimits(), TEXT("SimpleWorldTaperedCapsuleLimits"), SimulationToComponent, SizeScale, OutInfo.Limits, ECollisionSourceType::SimpleWorld, bUseSimpleWorldLimits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.GetSimpleWorldBoxLimits(), TEXT("SimpleWorldBoxLimits"), SimulationToComponent, SizeScale, OutInfo.Limits, ECollisionSourceType::SimpleWorld, bUseSimpleWorldLimits);
+	KawaiiPhysicsLibraryPrivate::AppendRuntimeLimits(Node.GetSimpleWorldGroundBoxLimits(), TEXT("SimpleWorldGroundBoxLimits"), SimulationToComponent, SizeScale, OutInfo.Limits, ECollisionSourceType::SimpleWorld, bUseSimpleWorldLimits);
+
+	const TArray<FModifyBoneConstraint>& MergedConstraints = Node.GetMergedBoneConstraints();
+	for (int32 ConstraintIndex = 0; ConstraintIndex < MergedConstraints.Num(); ++ConstraintIndex)
+	{
+		const FModifyBoneConstraint& Constraint = MergedConstraints[ConstraintIndex];
+		if (!Constraint.IsValid() ||
+			!Node.ModifyBones.IsValidIndex(Constraint.ModifyBoneIndex1) ||
+			!Node.ModifyBones.IsValidIndex(Constraint.ModifyBoneIndex2))
+		{
+			continue;
+		}
+
+		FKawaiiPhysicsRuntimeConstraintInfo& Info = OutInfo.Constraints.AddDefaulted_GetRef();
+		Info.BoneIndex1 = Constraint.ModifyBoneIndex1;
+		Info.BoneIndex2 = Constraint.ModifyBoneIndex2;
+		Info.BoneName1 = OutInfo.Bones[Info.BoneIndex1].BoneName;
+		Info.BoneName2 = OutInfo.Bones[Info.BoneIndex2].BoneName;
+		Info.SourceType = Constraint.bIsDummy ? EKawaiiPhysicsConstraintSourceType::AutoDummy :
+			ConstraintIndex < Node.BoneConstraints.Num() ? EKawaiiPhysicsConstraintSourceType::AnimNode :
+			EKawaiiPhysicsConstraintSourceType::DataAsset;
+	}
 }
 
 // transientストアはGC追跡外のため、UObject参照を保持する外力はここで拒否する
@@ -487,7 +836,7 @@ int32 KawaiiPhysics::QueueTransientExternalForceToNodes(TArrayView<FAnimNode_Kaw
 			continue;
 		}
 
-		if (QueueTransientExternalForceToNodeUnchecked(*Node, ExternalForce, LifetimeSeconds, HandleId))
+		if (KawaiiPhysicsLibraryPrivate::QueueTransientExternalForceToNodeUnchecked(*Node, ExternalForce, LifetimeSeconds, HandleId))
 		{
 			++AppliedNodeCount;
 		}
@@ -722,7 +1071,7 @@ bool UKawaiiPhysicsLibrary::SetSharedPublisherEnabled(
 	bool bEnabled)
 {
 	TSharedPtr<FKawaiiPhysicsSharedPublisherEntry> Entry =
-		ResolveLiveSharedPublisherEntry(Actor, SharedGroupTag);
+		KawaiiPhysicsLibraryPrivate::ResolveLiveSharedPublisherEntry(Actor, SharedGroupTag);
 	if (!Entry.IsValid())
 	{
 		return false;
@@ -738,7 +1087,7 @@ bool UKawaiiPhysicsLibrary::SetSimpleWorldCollisionSettingsOnSharedPublisher(
 	const FKawaiiPhysicsSimpleWorldCollisionSettings& Settings)
 {
 	TSharedPtr<FKawaiiPhysicsSharedPublisherEntry> Entry =
-		ResolveLiveSharedPublisherEntry(Actor, SharedGroupTag);
+		KawaiiPhysicsLibraryPrivate::ResolveLiveSharedPublisherEntry(Actor, SharedGroupTag);
 	if (!Entry.IsValid())
 	{
 		return false;
@@ -755,7 +1104,7 @@ bool UKawaiiPhysicsLibrary::GetSimpleWorldCollisionSettingsOnSharedPublisher(
 {
 	OutSettings = FKawaiiPhysicsSimpleWorldCollisionSettings();
 	TSharedPtr<FKawaiiPhysicsSharedPublisherEntry> Entry =
-		ResolveLiveSharedPublisherEntry(Actor, SharedGroupTag);
+		KawaiiPhysicsLibraryPrivate::ResolveLiveSharedPublisherEntry(Actor, SharedGroupTag);
 	if (!Entry.IsValid())
 	{
 		return false;
@@ -798,8 +1147,12 @@ bool UKawaiiPhysicsLibrary::StartProceduralWindGustOnSharedPublisher(
 	const float DecayTime,
 	const bool bRealTimeEnvelope)
 {
+	if (!KawaiiPhysicsLibraryPrivate::IsValidGustDuration(Duration, TEXT("StartProceduralWindGustOnSharedPublisher")))
+	{
+		return false;
+	}
 	TSharedPtr<FKawaiiPhysicsSharedPublisherEntry> Entry =
-		ResolveLiveSharedPublisherEntry(Actor, SharedGroupTag);
+		KawaiiPhysicsLibraryPrivate::ResolveLiveSharedPublisherEntry(Actor, SharedGroupTag);
 	if (!Entry.IsValid())
 	{
 		return false;
@@ -817,7 +1170,7 @@ bool UKawaiiPhysicsLibrary::StopProceduralWindGustOnSharedPublisher(
 	const float BlendOutTime)
 {
 	TSharedPtr<FKawaiiPhysicsSharedPublisherEntry> Entry =
-		ResolveLiveSharedPublisherEntry(Actor, SharedGroupTag);
+		KawaiiPhysicsLibraryPrivate::ResolveLiveSharedPublisherEntry(Actor, SharedGroupTag);
 	if (!Entry.IsValid())
 	{
 		return false;
@@ -833,7 +1186,7 @@ bool UKawaiiPhysicsLibrary::SetProceduralWindParametersOnSharedPublisher(
 	const FKawaiiProceduralWindDynamicParams& Params)
 {
 	TSharedPtr<FKawaiiPhysicsSharedPublisherEntry> Entry =
-		ResolveLiveSharedPublisherEntry(Actor, SharedGroupTag);
+		KawaiiPhysicsLibraryPrivate::ResolveLiveSharedPublisherEntry(Actor, SharedGroupTag);
 	if (!Entry.IsValid())
 	{
 		return false;
@@ -870,6 +1223,72 @@ int32 UKawaiiPhysicsLibrary::GetSimpleWorldColliderCountOnComponent(
 	return Count;
 }
 
+int32 UKawaiiPhysicsLibrary::GetRuntimeNodeInfosOnComponent(
+	USkeletalMeshComponent* MeshComp, const FGameplayTagContainer& FilterTags,
+	bool bFilterExactMatch, TArray<FKawaiiPhysicsRuntimeNodeInfo>& OutInfos, FString& OutError)
+{
+	OutInfos.Reset();
+	OutError.Reset();
+	if (!MeshComp)
+	{
+		OutError = TEXT("Skeletal mesh component is null.");
+		return -1;
+	}
+
+	const auto CollectFromAnimInstance = [&](UAnimInstance* AnimInstance)
+	{
+		if (!AnimInstance || !AnimInstance->GetClass())
+		{
+			return;
+		}
+		const IAnimClassInterface* AnimClassInterface = IAnimClassInterface::GetFromClass(AnimInstance->GetClass());
+		if (!AnimClassInterface)
+		{
+			return;
+		}
+
+		const TArray<FStructProperty*>& AnimNodeProperties = AnimClassInterface->GetAnimNodeProperties();
+		for (int32 NodeIndex = 0; NodeIndex < AnimNodeProperties.Num(); ++NodeIndex)
+		{
+			if (!AnimNodeProperties[NodeIndex]->Struct->IsChildOf(FKawaiiPhysicsReference::FInternalNodeType::StaticStruct()))
+			{
+				continue;
+			}
+			EAnimNodeReferenceConversionResult Result;
+			FKawaiiPhysicsReference Reference = ConvertToKawaiiPhysics(FAnimNodeReference(AnimInstance, NodeIndex), Result);
+			if (Result != EAnimNodeReferenceConversionResult::Succeeded)
+			{
+				continue;
+			}
+			const FGameplayTag& Tag = Reference.GetAnimNode<FAnimNode_KawaiiPhysics>().KawaiiPhysicsTag;
+			if (!FilterTags.IsEmpty() && !UBlueprintGameplayTagLibrary::MatchesAnyTags(Tag, FilterTags, bFilterExactMatch))
+			{
+				continue;
+			}
+
+			Reference.CallAnimNodeFunction<FAnimNode_KawaiiPhysics>(
+				TEXT("GetRuntimeNodeInfosOnComponent"),
+				[&OutInfos, AnimInstance, NodeIndex](FAnimNode_KawaiiPhysics& Node)
+				{
+					FKawaiiPhysicsRuntimeNodeInfo& Info = OutInfos.AddDefaulted_GetRef();
+					KawaiiPhysics::BuildRuntimeNodeInfo(Node, Info);
+					Info.AnimInstanceClassName = AnimInstance->GetClass()->GetFName();
+					Info.NodeIndex = NodeIndex;
+				});
+		}
+	};
+
+	CollectFromAnimInstance(MeshComp->GetAnimInstance());
+	const TArray<UAnimInstance*>& LinkedInstances =
+		const_cast<const USkeletalMeshComponent*>(MeshComp)->GetLinkedAnimInstances();
+	for (UAnimInstance* LinkedInstance : LinkedInstances)
+	{
+		CollectFromAnimInstance(LinkedInstance);
+	}
+	CollectFromAnimInstance(MeshComp->GetPostProcessInstance());
+	return OutInfos.Num();
+}
+
 bool UKawaiiPhysicsLibrary::IsNodePropertyAccessible(const FProperty* Property)
 {
 	if (!Property)
@@ -887,7 +1306,7 @@ bool UKawaiiPhysicsLibrary::IsNodePropertyAccessible(const FProperty* Property)
 		return false;
 	}
 
-	if (IsDeniedRuntimeNodePropertyName(Property->GetFName()))
+	if (KawaiiPhysicsLibraryPrivate::IsDeniedRuntimeNodePropertyName(Property->GetFName()))
 	{
 		return false;
 	}
@@ -905,17 +1324,62 @@ bool UKawaiiPhysicsLibrary::IsNodePropertyAccessible(FName PropertyName)
 
 bool UKawaiiPhysicsLibrary::DoesNodePropertyRequireModifyBonesReinit(FName PropertyName)
 {
-	return GetNodeModifyBonesReinitPropertyNames().Contains(PropertyName);
+	return KawaiiPhysicsLibraryPrivate::GetNodeModifyBonesReinitPropertyNames().Contains(PropertyName);
+}
+
+bool UKawaiiPhysicsLibrary::DoesNodePropertyRequireBoneReferencesReinit(FName PropertyName)
+{
+	return KawaiiPhysicsLibraryPrivate::GetNodeBoneReferencesReinitPropertyNames().Contains(PropertyName);
+}
+
+bool UKawaiiPhysicsLibrary::DoesNodePropertyRequireLimitAssetsReapply(FName PropertyName)
+{
+	return KawaiiPhysicsLibraryPrivate::GetNodeLimitAssetsReapplyPropertyNames().Contains(PropertyName);
+}
+
+void UKawaiiPhysicsLibrary::RequestNodeReinitForChangedProperty(FAnimNode_KawaiiPhysics& Node, FName PropertyName)
+{
+	if (DoesNodePropertyRequireModifyBonesReinit(PropertyName))
+	{
+		Node.RequestModifyBonesReinit();
+	}
+	if (DoesNodePropertyRequireBoneReferencesReinit(PropertyName))
+	{
+		Node.RequestBoneReferencesReinit();
+	}
+	if (DoesNodePropertyRequireLimitAssetsReapply(PropertyName))
+	{
+		Node.RequestLimitAssetsReapply();
+	}
+	// SyncBones の対象（子ボーン一覧・ModifyBone の番号）は InitSyncBones でしか作られない。ModifyBones は作り直さず、
+	// 対象だけを作り直す（設定を毎フレーム動かしても物理状態をリセットしない）
+	if (PropertyName == GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, SyncBones))
+	{
+		Node.RequestSyncBonesReinit();
+	}
+	if (DoesNodePropertyRequireSharedCollisionReinit(PropertyName))
+	{
+		Node.RequestSharedCollisionReinit();
+	}
+	if (DoesNodePropertyRequireSimpleWorldCollisionReinit(PropertyName))
+	{
+		Node.RequestSimpleWorldCollisionReinit();
+	}
 }
 
 bool UKawaiiPhysicsLibrary::DoesNodePropertyRequireSharedCollisionReinit(FName PropertyName)
 {
-	return GetNodeSharedCollisionReinitPropertyNames().Contains(PropertyName);
+	return KawaiiPhysicsLibraryPrivate::GetNodeSharedCollisionReinitPropertyNames().Contains(PropertyName);
 }
 
 bool UKawaiiPhysicsLibrary::DoesNodePropertyRequireSimpleWorldCollisionReinit(FName PropertyName)
 {
-	return GetNodeSimpleWorldCollisionReinitPropertyNames().Contains(PropertyName);
+	return KawaiiPhysicsLibraryPrivate::GetNodeSimpleWorldCollisionReinitPropertyNames().Contains(PropertyName);
+}
+
+bool UKawaiiPhysicsLibrary::AreNodePropertySettingsIdentical(const FProperty* Property, const void* A, const void* B)
+{
+	return KawaiiPhysicsLibraryPrivate::AreSettingsIdentical(Property, A, B);
 }
 
 bool UKawaiiPhysicsLibrary::SetNodeWildcardPropertyValue(FAnimNode_KawaiiPhysics& Node, FName PropertyName,
@@ -929,18 +1393,13 @@ bool UKawaiiPhysicsLibrary::SetNodeWildcardPropertyValue(FAnimNode_KawaiiPhysics
 
 	if (void* NodeValuePtr = Property->ContainerPtrToValuePtr<void>(&Node))
 	{
-		Property->CopyCompleteValue(NodeValuePtr, ValuePtr);
-		if (DoesNodePropertyRequireModifyBonesReinit(PropertyName))
+		// 値が変わったときだけ書き込み、再初期化を要求する。同じ値を毎フレーム設定しても作り直しや物理状態のリセットが
+		// 起きないようにするため。また FBoneReference は名前しか比較されないので、同じ名前の未初期化の参照で上書きすると
+		// 初期化済みのボーン番号が消え、再初期化も要求されないままノードが止まる
+		if (!AreNodePropertySettingsIdentical(Property, NodeValuePtr, ValuePtr))
 		{
-			Node.RequestModifyBonesReinit();
-		}
-		if (DoesNodePropertyRequireSharedCollisionReinit(PropertyName))
-		{
-			Node.RequestSharedCollisionReinit();
-		}
-		if (DoesNodePropertyRequireSimpleWorldCollisionReinit(PropertyName))
-		{
-			Node.RequestSimpleWorldCollisionReinit();
+			Property->CopyCompleteValue(NodeValuePtr, ValuePtr);
+			RequestNodeReinitForChangedProperty(Node, PropertyName);
 		}
 		return true;
 	}
@@ -977,26 +1436,24 @@ bool UKawaiiPhysicsLibrary::SetNodePropertyValueFromString(FAnimNode_KawaiiPhysi
 
 	if (void* NodeValuePtr = Property->ContainerPtrToValuePtr<void>(&Node))
 	{
+		// 現在値のコピーへ読み込み、値が変わったときだけノードへ書き戻す。配列は読み込みで要素が作り直されるので、
+		// 同じ値でも直接読み込むと FBoneReference の初期化済みのボーン番号が消える（再初期化は要求されない）
+		void* TempValue = FMemory::Malloc(Property->GetSize(), Property->GetMinAlignment());
+		Property->InitializeValue(TempValue);
+		Property->CopyCompleteValue(TempValue, NodeValuePtr);
 #if UE_VERSION_OLDER_THAN(5, 1, 0)
-		if (Property->ImportText(*ValueText, NodeValuePtr, PPF_None, nullptr) != nullptr)
+		const bool bImported = Property->ImportText(*ValueText, TempValue, PPF_None, nullptr) != nullptr;
 #else
-		if (Property->ImportText_Direct(*ValueText, NodeValuePtr, nullptr, PPF_None) != nullptr)
+		const bool bImported = Property->ImportText_Direct(*ValueText, TempValue, nullptr, PPF_None) != nullptr;
 #endif
+		if (bImported && !AreNodePropertySettingsIdentical(Property, NodeValuePtr, TempValue))
 		{
-			if (DoesNodePropertyRequireModifyBonesReinit(PropertyName))
-			{
-				Node.RequestModifyBonesReinit();
-			}
-			if (DoesNodePropertyRequireSharedCollisionReinit(PropertyName))
-			{
-				Node.RequestSharedCollisionReinit();
-			}
-			if (DoesNodePropertyRequireSimpleWorldCollisionReinit(PropertyName))
-			{
-				Node.RequestSimpleWorldCollisionReinit();
-			}
-			return true;
+			Property->CopyCompleteValue(NodeValuePtr, TempValue);
+			RequestNodeReinitForChangedProperty(Node, PropertyName);
 		}
+		Property->DestroyValue(TempValue);
+		FMemory::Free(TempValue);
+		return bImported;
 	}
 
 	return false;
@@ -1026,6 +1483,46 @@ bool UKawaiiPhysicsLibrary::GetNodePropertyValueAsString(const FAnimNode_KawaiiP
 	return false;
 }
 
+int32 UKawaiiPhysicsLibrary::ApplyPresetDataAssetToNode(FAnimNode_KawaiiPhysics& Node,
+	const UKawaiiPhysicsPresetDataAsset& Preset, const FKawaiiPhysicsPresetApplyOptions& Options)
+{
+	int32 ChangedPropertyCount = 0;
+	const float PreviousRadius = Node.PhysicsSettings.Radius;
+	for (TFieldIterator<FProperty> PropertyIt(FAnimNode_KawaiiPhysics::StaticStruct(), EFieldIteratorFlags::ExcludeSuper);
+	     PropertyIt; ++PropertyIt)
+	{
+		const FProperty& Property = **PropertyIt;
+		const FName PropertyName = Property.GetFName();
+		if (!UKawaiiPhysicsPresetDataAsset::ShouldApplyNodeProperty(Property, Options) ||
+			PropertyName == GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, ExternalForces) ||
+			PropertyName == GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, CustomExternalForces) ||
+			PropertyName == GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, bNeedWarmUp))
+		{
+			continue;
+		}
+
+		void* NodeValuePtr = Property.ContainerPtrToValuePtr<void>(&Node);
+		const void* PresetValuePtr = Property.ContainerPtrToValuePtr<void>(&Preset.Node);
+		if (!AreNodePropertySettingsIdentical(&Property, NodeValuePtr, PresetValuePtr))
+		{
+			Property.CopyCompleteValue(NodeValuePtr, PresetValuePtr);
+			RequestNodeReinitForChangedProperty(Node, PropertyName);
+			++ChangedPropertyCount;
+		}
+	}
+	if (ChangedPropertyCount > 0)
+	{
+		Node.RequestPhysicsSettingsRefresh();
+	}
+	// BoneConstraint の分割で入る bridge ダミーは構築時の Radius で要否が決まるので、Radius が変わったら作り直す
+	// （Densify の場合は ShouldReinitModifyBones が Radius の変化を検知する）
+	if (Node.BoneConstraintSubdivisionCount > 0 && !FMath::IsNearlyEqual(PreviousRadius, Node.PhysicsSettings.Radius))
+	{
+		Node.RequestModifyBonesReinit();
+	}
+	return ChangedPropertyCount;
+}
+
 FKawaiiPhysicsReference UKawaiiPhysicsLibrary::ApplyPresetDataAsset(EKawaiiPhysicsAccessResult& ExecResult,
                                                                     const FKawaiiPhysicsReference& KawaiiPhysics,
                                                                     UKawaiiPhysicsPresetDataAsset* Preset,
@@ -1042,9 +1539,7 @@ FKawaiiPhysicsReference UKawaiiPhysicsLibrary::ApplyPresetDataAsset(EKawaiiPhysi
 		TEXT("ApplyPresetDataAsset"),
 		[&ExecResult, Preset, Options](FAnimNode_KawaiiPhysics& InKawaiiPhysics)
 		{
-			Preset->ApplyToNode(InKawaiiPhysics, Options, nullptr);
-			InKawaiiPhysics.RequestModifyBonesReinit();
-			InKawaiiPhysics.RequestSharedCollisionReinit();
+			ApplyPresetDataAssetToNode(InKawaiiPhysics, *Preset, Options);
 			ExecResult = EKawaiiPhysicsAccessResult::Valid;
 		});
 
@@ -1071,8 +1566,12 @@ FKawaiiPhysicsReference UKawaiiPhysicsLibrary::SetRootBoneName(const FKawaiiPhys
 		TEXT("SetRootBoneName"),
 		[RootBoneName](FAnimNode_KawaiiPhysics& InKawaiiPhysics)
 		{
-			InKawaiiPhysics.RootBone = FBoneReference(RootBoneName);
-			InKawaiiPhysics.RequestModifyBonesReinit();
+			// 同じ名前なら何もしない（作り直しで物理状態をリセットせず、初期化済みのボーン番号も消さない）
+			if (InKawaiiPhysics.RootBone.BoneName != RootBoneName)
+			{
+				InKawaiiPhysics.RootBone = FBoneReference(RootBoneName);
+				InKawaiiPhysics.RequestModifyBonesReinit();
+			}
 		});
 
 	return KawaiiPhysics;
@@ -1099,6 +1598,16 @@ FKawaiiPhysicsReference UKawaiiPhysicsLibrary::SetExcludeBoneNames(const FKawaii
 		TEXT("SetExcludeBoneNames"),
 		[&ExcludeBoneNames](FAnimNode_KawaiiPhysics& InKawaiiPhysics)
 		{
+			// 同じ並びなら何もしない（作り直しで物理状態をリセットせず、初期化済みのボーン番号も消さない）
+			bool bSame = InKawaiiPhysics.ExcludeBones.Num() == ExcludeBoneNames.Num();
+			for (int32 Index = 0; bSame && Index < ExcludeBoneNames.Num(); ++Index)
+			{
+				bSame = InKawaiiPhysics.ExcludeBones[Index].BoneName == ExcludeBoneNames[Index];
+			}
+			if (bSame)
+			{
+				return;
+			}
 			InKawaiiPhysics.ExcludeBones.Empty();
 			for (auto& ExcludeBoneName : ExcludeBoneNames)
 			{
@@ -1153,6 +1662,8 @@ bool UKawaiiPhysicsLibrary::AddExternalForce(const FKawaiiPhysicsReference& Kawa
 		{
 			ExternalForcePtr->ExternalOwner = Owner;
 			ExternalForcePtr->bIsOneShot = bIsOneShot;
+			// 追加先のノードで最初に使う前に初期化させる（別のノードから取得した外力でも初期化し直す）
+			ExternalForcePtr->ResetRuntimeInitialized();
 
 			KawaiiPhysics.CallAnimNodeFunction<FAnimNode_KawaiiPhysics>(
 				TEXT("AddExternalForce"),
@@ -1264,7 +1775,7 @@ FKawaiiPhysicsReference UKawaiiPhysicsLibrary::AddTransientExternalForce(
 		[&ExecResult, ExternalForce = MoveTemp(ExternalForce), LifetimeSeconds, HandleId](
 			FAnimNode_KawaiiPhysics& InKawaiiPhysics) mutable
 		{
-			if (QueueTransientExternalForceToNodeUnchecked(InKawaiiPhysics, ExternalForce, LifetimeSeconds,
+			if (KawaiiPhysicsLibraryPrivate::QueueTransientExternalForceToNodeUnchecked(InKawaiiPhysics, ExternalForce, LifetimeSeconds,
 			                                                HandleId))
 			{
 				ExecResult = EKawaiiPhysicsAccessExternalForceResult::Valid;
@@ -1306,7 +1817,7 @@ int32 UKawaiiPhysicsLibrary::AddTransientExternalForceOnComponent(
 			[&AppliedNodeCount, &ExternalForce, LifetimeSeconds, HandleId](
 				FAnimNode_KawaiiPhysics& InKawaiiPhysics) mutable
 			{
-				if (QueueTransientExternalForceToNodeUnchecked(InKawaiiPhysics, ExternalForce, LifetimeSeconds,
+				if (KawaiiPhysicsLibraryPrivate::QueueTransientExternalForceToNodeUnchecked(InKawaiiPhysics, ExternalForce, LifetimeSeconds,
 				                                                HandleId))
 				{
 					++AppliedNodeCount;
@@ -1337,6 +1848,10 @@ FKawaiiPhysicsReference UKawaiiPhysicsLibrary::StartProceduralWindGust(
 {
 	ExecResult = EKawaiiPhysicsAccessExternalForceResult::NotValid;
 	OutHandle.Id = 0;
+	if (!KawaiiPhysicsLibraryPrivate::IsValidGustDuration(Duration, TEXT("StartProceduralWindGust")))
+	{
+		return KawaiiPhysics;
+	}
 
 	const ::KawaiiPhysics::FWindGustEnvelope Envelope =
 		::KawaiiPhysics::ResolveWindGustEnvelope(Duration, RiseTime, DecayTime);
@@ -1380,9 +1895,9 @@ FKawaiiPhysicsReference UKawaiiPhysicsLibrary::SetProceduralWindParameters(
 			}
 
 			if (FKawaiiPhysics_ExternalForce_ProceduralWind* ProceduralWind =
-				GetMutableProceduralWind(InKawaiiPhysics.ExternalForces[ExternalForceIndex]))
+				KawaiiPhysicsLibraryPrivate::GetMutableProceduralWind(InKawaiiPhysics.ExternalForces[ExternalForceIndex]))
 			{
-				if (QueueProceduralWindParams(*ProceduralWind, Params))
+				if (KawaiiPhysicsLibraryPrivate::QueueProceduralWindParams(*ProceduralWind, Params))
 				{
 					ExecResult = EKawaiiPhysicsAccessExternalForceResult::Valid;
 				}
@@ -1411,7 +1926,7 @@ FKawaiiPhysicsReference UKawaiiPhysicsLibrary::GetProceduralWindParameters(
 			}
 
 			if (FKawaiiPhysics_ExternalForce_ProceduralWind* ProceduralWind =
-				GetMutableProceduralWind(InKawaiiPhysics.ExternalForces[ExternalForceIndex]))
+				KawaiiPhysicsLibraryPrivate::GetMutableProceduralWind(InKawaiiPhysics.ExternalForces[ExternalForceIndex]))
 			{
 				OutParams = ProceduralWind->BuildDynamicParamsSnapshot();
 				ExecResult = EKawaiiPhysicsAccessExternalForceResult::Valid;
@@ -1435,6 +1950,10 @@ int32 UKawaiiPhysicsLibrary::StartProceduralWindGustOnComponent(
 	const bool bRealTimeEnvelope)
 {
 	OutHandle.Id = 0;
+	if (!KawaiiPhysicsLibraryPrivate::IsValidGustDuration(Duration, TEXT("StartProceduralWindGustOnComponent")))
+	{
+		return 0;
+	}
 	int32 AppliedNodeCount = 0;
 
 	const ::KawaiiPhysics::FWindGustEnvelope Envelope =
@@ -1810,9 +2329,9 @@ int32 UKawaiiPhysicsLibrary::SetProceduralWindParametersOnComponent(
 				for (FInstancedStruct& InstancedStruct : InKawaiiPhysics.ExternalForces)
 				{
 					if (FKawaiiPhysics_ExternalForce_ProceduralWind* ProceduralWind =
-						GetMutableProceduralWind(InstancedStruct))
+						KawaiiPhysicsLibraryPrivate::GetMutableProceduralWind(InstancedStruct))
 					{
-						if (QueueProceduralWindParams(*ProceduralWind, Params))
+						if (KawaiiPhysicsLibraryPrivate::QueueProceduralWindParams(*ProceduralWind, Params))
 						{
 							++AppliedForceCount;
 						}
@@ -1850,9 +2369,9 @@ FKawaiiPhysicsReference UKawaiiPhysicsLibrary::ApplyProceduralWindPreset(
 			}
 
 			if (FKawaiiPhysics_ExternalForce_ProceduralWind* ProceduralWind =
-				GetMutableProceduralWind(InKawaiiPhysics.ExternalForces[ExternalForceIndex]))
+				KawaiiPhysicsLibraryPrivate::GetMutableProceduralWind(InKawaiiPhysics.ExternalForces[ExternalForceIndex]))
 			{
-				if (QueueProceduralWindParams(*ProceduralWind, Params))
+				if (KawaiiPhysicsLibraryPrivate::QueueProceduralWindParams(*ProceduralWind, Params))
 				{
 					ExecResult = EKawaiiPhysicsAccessExternalForceResult::Valid;
 				}
@@ -1889,9 +2408,9 @@ int32 UKawaiiPhysicsLibrary::ApplyProceduralWindPresetOnComponent(
 				for (FInstancedStruct& InstancedStruct : InKawaiiPhysics.ExternalForces)
 				{
 					if (FKawaiiPhysics_ExternalForce_ProceduralWind* ProceduralWind =
-						GetMutableProceduralWind(InstancedStruct))
+						KawaiiPhysicsLibraryPrivate::GetMutableProceduralWind(InstancedStruct))
 					{
-						if (QueueProceduralWindParams(*ProceduralWind, Params))
+						if (KawaiiPhysicsLibraryPrivate::QueueProceduralWindParams(*ProceduralWind, Params))
 						{
 							++AppliedForceCount;
 						}

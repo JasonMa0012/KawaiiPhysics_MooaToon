@@ -2,7 +2,7 @@
 
 #include "ExternalForces/KawaiiPhysicsExternalForce_Wind.h"
 
-#include "SceneInterface.h"
+#include "Math/Matrix.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(KawaiiPhysicsExternalForce_Wind)
 
@@ -13,25 +13,34 @@ void FKawaiiPhysics_ExternalForce_Wind::PreApply(FAnimNode_KawaiiPhysics& Node, 
 {
 	Super::PreApply(Node, PoseContext);
 
-	// SkeletalMeshComponentがnullの場合のクラッシュを回避
-	const USkeletalMeshComponent* SkelComp = PoseContext.AnimInstanceProxy->GetSkelMeshComponent();
-	World = SkelComp ? SkelComp->GetWorld() : nullptr;
-
-	// 風パラメータ（Scene問い合わせ）はフレーム1回だけ取得してキャッシュする。固定サブステップ時に
-	// ワーカースレッドから毎ステップ Scene を触らないため（§7-E）。サブステップ間は同じ風入力を使い回す。
+	// 風パラメータはフレーム1回だけ取得してキャッシュし、サブステップ間は同じ風入力を使い回す。
+	// Scene の風源はワーカースレッドから読まず、ノードが PreUpdate（GameThread）で取得した値を使う。
 	const int32 NumBones = Node.ModifyBones.Num();
 	CachedWindDirection.Reset();
 	CachedWindSpeed.Reset();
 
-	const FSceneInterface* Scene = World && World->Scene ? World->Scene : nullptr;
-	if (!Scene)
-	{
-		return;
-	}
-
 	// 添字でアクセスするため ModifyBones と同数で確保。未適用ボーンは Speed=負値のままにする。
 	CachedWindDirection.SetNumZeroed(NumBones);
 	CachedWindSpeed.Init(-1.0f, NumBones);
+	CachedWindDirectionInComponentSpace.SetNum(NumBones);
+	// 設定キャッシュは PreApply 後に更新されるため、ステップ計画の予測には依存しない。
+	const bool bPrepareStepDirection = Node.SimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace
+		&& ExternalForceSpace != EExternalForceSpace::BoneSpace;
+	// FTransform の往復は回転と非一様・負スケールで相殺しない。
+	// 終端の Component → sim の実際のベクトル写像を行列にし、その逆をフレームに一度だけ作る。
+	// 基準ボーンのスケールに 0 の軸があると写像に逆が無い（FMatrix::Inverse は単位行列を返す）。
+	// そのフレームはステップ用の方向を使わず、従来の sim 空間の標本を使う。
+	FMatrix SimToComponentVectorMatrix = FMatrix::Identity;
+	bUseStepWindDirection = bPrepareStepDirection;
+	if (bPrepareStepDirection && WindDirectionNoiseAngle > 0)
+	{
+		const FMatrix ComponentToSimVectorMatrix = Node.GetBaseBoneSpace2ComponentSpace().Inverse().ToMatrixWithScale();
+		bUseStepWindDirection = FMath::Abs(ComponentToSimVectorMatrix.RotDeterminant()) > SMALL_NUMBER;
+		if (bUseStepWindDirection)
+		{
+			SimToComponentVectorMatrix = ComponentToSimVectorMatrix.Inverse();
+		}
+	}
 
 	for (int32 BoneIndex = 0; BoneIndex < NumBones; ++BoneIndex)
 	{
@@ -41,37 +50,45 @@ void FKawaiiPhysics_ExternalForce_Wind::PreApply(FAnimNode_KawaiiPhysics& Node, 
 			continue;
 		}
 
+		// ノードの WindSampleMode に従い、ボーンごと、またはノード中心で取得した風を使う
 		FVector WindDirection = FVector::ZeroVector;
-		float WindSpeed = 0.0f, WindMinGust = 0.0f, WindMaxGust = 0.0f;
-		Scene->GetWindParameters(Node.ConvertSimulationSpaceVector(PoseContext, Node.SimulationSpace,
-			                         EKawaiiPhysicsSimulationSpace::WorldSpace, Bone.PoseLocation),
-		                         WindDirection, WindSpeed, WindMinGust, WindMaxGust);
+		float WindSpeed = 0.0f;
+		if (!Node.GetWindSample(BoneIndex, WindDirection, WindSpeed))
+		{
+			continue;
+		}
 
-		// SimulationSpace の風向きと風速を分けて保存。ForceRate・dt は Apply で毎ステップ適用。
-		// 方向ノイズ(VRandCone)はフレーム頭で1回だけここで適用し、サブステップ間で同一値を使う
-		// （ノイズ分散が NumStep＝フレームレートに依存しないようにする。
+		// 方向変換とノイズ生成は全経路で従来どおり。ボーンごとの標本と乱数の消費順を保つ。
 		const FVector SimSpaceDir = Node.ConvertSimulationSpaceVector(PoseContext,
 			EKawaiiPhysicsSimulationSpace::WorldSpace, Node.SimulationSpace, WindDirection);
 		CachedWindDirection[BoneIndex] = (WindDirectionNoiseAngle > 0)
-			                                 ? FMath::VRandCone(
-				                                 SimSpaceDir, FMath::DegreesToRadians(WindDirectionNoiseAngle))
-			                                 : SimSpaceDir;
+			? FMath::VRandCone(SimSpaceDir, FMath::DegreesToRadians(WindDirectionNoiseAngle)) : SimSpaceDir;
+		if (bUseStepWindDirection)
+		{
+			// ノイズありは生成済みの同じ標本を厳密な逆写像で戻す。乱数は追加しない。
+			CachedWindDirectionInComponentSpace[BoneIndex] = WindDirectionNoiseAngle > 0
+				? FVector(SimToComponentVectorMatrix.TransformVector(CachedWindDirection[BoneIndex]))
+				: Node.ConvertSimulationSpaceVector(PoseContext, EKawaiiPhysicsSimulationSpace::WorldSpace,
+					EKawaiiPhysicsSimulationSpace::ComponentSpace, WindDirection);
+		}
 		CachedWindSpeed[BoneIndex] = WindSpeed;
 	}
+	// ほかの組み込み外力と同じく、この評価で作った方向だけを使う（派生が Super を呼ばなくなっても古い方向を回さない）。
+	StepWindDirectionSerial = bUseStepWindDirection ? Node.GetExternalForcePreApplySerial() : 0;
 }
 
 void FKawaiiPhysics_ExternalForce_Wind::Apply(FKawaiiPhysicsModifyBone& Bone, FAnimNode_KawaiiPhysics& Node,
                                               FComponentSpacePoseContext& PoseContext, const FTransform& BoneTM)
 {
-	// PreApply でキャッシュ済みの風入力を Bone.Index で参照（Scene には触らない / §7-E）。
+	// PreApply でキャッシュ済みの風入力を Bone.Index で参照（Scene には触らない）。
 	// 負の風速＝このボーンには未適用（CanApply不可 / Scene無効）、または風速ゼロ → スキップ。
-	if (!CachedWindSpeed.IsValidIndex(Bone.Index))
-	{
-		return;
-	}
-	const float WindSpeed = CachedWindSpeed[Bone.Index];
+	const float WindSpeed = CachedWindSpeed.IsValidIndex(Bone.Index) ? CachedWindSpeed[Bone.Index] : 0.0f;
 	if (WindSpeed <= KINDA_SMALL_NUMBER)
 	{
+#if ENABLE_ANIM_DEBUG
+		// 風が止まった後に古い矢印を残さない
+		BoneForceMap.Remove(GetBoneForceKey(Bone));
+#endif
 		return;
 	}
 
@@ -85,11 +102,13 @@ void FKawaiiPhysics_ExternalForce_Wind::Apply(FKawaiiPhysicsModifyBone& Bone, FA
 
 	// 方向ノイズは PreApply でフレーム単位に適用済み。ここでは風速のみ乗算する。
 	// Scene 問い合わせ・乱数をサブステップに依存させない（フレームレート非依存）。
-	const FVector WindDirection = CachedWindDirection[Bone.Index] * WindSpeed;
+	const FVector WindDirection = (bUseStepWindDirection && Node.IsUsingBaseBoneStepTransforms()
+		&& StepWindDirectionSerial == Node.GetExternalForcePreApplySerial()
+		? Node.ConvertComponentVectorToSimulationSpace(PoseContext, CachedWindDirectionInComponentSpace[Bone.Index])
+		: CachedWindDirection[Bone.Index]) * WindSpeed;
 	Bone.Location += WindDirection * ForceRate * RandomizedForceScale * Node.GetStepDeltaTime();
 
 #if ENABLE_ANIM_DEBUG
-	BoneForceMap.Add(Bone.BoneRef.BoneName, WindDirection * ForceRate * RandomizedForceScale);
-	AnimDrawDebug(Bone, Node, PoseContext);
+	BoneForceMap.Add(GetBoneForceKey(Bone), WindDirection * ForceRate * RandomizedForceScale);
 #endif
 }

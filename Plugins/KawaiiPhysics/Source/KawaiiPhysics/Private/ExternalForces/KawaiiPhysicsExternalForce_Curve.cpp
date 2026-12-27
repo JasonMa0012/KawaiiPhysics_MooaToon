@@ -9,6 +9,8 @@ DECLARE_CYCLE_STAT(TEXT("KawaiiPhysics_ExternalForce_Curve_Apply"), STAT_KawaiiP
 
 void FKawaiiPhysics_ExternalForce_Curve::InitMaxCurveTime()
 {
+	// 前回の値を引き継がない（カーブを短くした場合や、初期化し直した場合に古い長さが残らないように）
+	MaxCurveTime = 0.0f;
 	if (const FRichCurve* CurveX = ForceCurve.GetRichCurve(0); CurveX && !CurveX->IsEmpty())
 	{
 		MaxCurveTime = FMath::Max(MaxCurveTime, CurveX->GetLastKey().Time);
@@ -39,6 +41,11 @@ void FKawaiiPhysics_ExternalForce_Curve::PreApply(FAnimNode_KawaiiPhysics& Node,
 	InitMaxCurveTime();
 #endif
 
+	// 非有限な TimeScale が一度でも入ると Time は足し算では戻らないため、先頭からやり直す
+	if (!FMath::IsFinite(Time))
+	{
+		Time = 0.0f;
+	}
 	PrevTime = Time;
 
 	if (CurveEvaluateType == EExternalForceCurveEvaluateType::Single)
@@ -101,7 +108,10 @@ void FKawaiiPhysics_ExternalForce_Curve::PreApply(FAnimNode_KawaiiPhysics& Node,
 	}
 
 	// BoneSpace はボーンローカルの生ベクトルをキャッシュし、Apply 側で BoneTM を1回だけ掛ける
+	ForceInComponentSpace = ConvertExternalForceToComponentSpace(Node, PoseContext, Force);
 	Force = ConvertExternalForceToSimulationSpace(Node, PoseContext, Force);
+	ForceInSimSpaceAtPreApply = Force;
+	ForcePreApplySerial = Node.GetExternalForcePreApplySerial();
 }
 
 void FKawaiiPhysics_ExternalForce_Curve::Apply(FKawaiiPhysicsModifyBone& Bone, FAnimNode_KawaiiPhysics& Node,
@@ -126,19 +136,19 @@ void FKawaiiPhysics_ExternalForce_Curve::Apply(FKawaiiPhysicsModifyBone& Bone, F
 		Bone.Location += BoneForce * ForceRate * Node.GetStepDeltaTime();
 
 #if ENABLE_ANIM_DEBUG
-		BoneForceMap.Add(Bone.BoneRef.BoneName, BoneForce * ForceRate);
+		BoneForceMap.Add(GetBoneForceKey(Bone), BoneForce * ForceRate);
 #endif
 	}
 	else
 	{
-		Bone.Location += Force * ForceRate * Node.GetStepDeltaTime();
+		// この評価で未準備、または派生が Force を置き換えた場合は、従来の sim 空間の値を使う。
+		const FVector StepForce = Node.IsUsingBaseBoneStepTransforms() && ForcePreApplySerial == Node.GetExternalForcePreApplySerial()
+			&& FMemory::Memcmp(&Force, &ForceInSimSpaceAtPreApply, sizeof(FVector)) == 0
+			? Node.ConvertComponentVectorToSimulationSpace(PoseContext, ForceInComponentSpace) : Force;
+		Bone.Location += StepForce * ForceRate * Node.GetStepDeltaTime();
 
 #if ENABLE_ANIM_DEBUG
-		BoneForceMap.Add(Bone.BoneRef.BoneName, Force * ForceRate);
+		BoneForceMap.Add(GetBoneForceKey(Bone), StepForce * ForceRate);
 #endif
 	}
-
-#if ENABLE_ANIM_DEBUG
-	AnimDrawDebug(Bone, Node, PoseContext);
-#endif
 }

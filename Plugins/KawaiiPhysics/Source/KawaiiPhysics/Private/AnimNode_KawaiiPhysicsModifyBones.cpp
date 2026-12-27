@@ -3,6 +3,7 @@
 #include "AnimNode_KawaiiPhysics.h"
 
 #include "AnimationRuntime.h"
+#include "KawaiiPhysicsAngleLimit.h"
 #include "KawaiiPhysicsBoneConstraintsDataAsset.h"
 #include "KawaiiPhysicsCustomExternalForce.h"
 #include "ExternalForces/KawaiiPhysicsExternalForce.h"
@@ -61,6 +62,13 @@ void FAnimNode_KawaiiPhysics::InitializeBoneReferences(const FBoneContainer& Req
 	Initialize(BoxLimits);
 	Initialize(PlanarLimits);
 
+	// データアセット・PhysicsAsset・Mirror 由来のコリジョンも、LOD 変更で CompactPose のインデックスが変わる
+	Initialize(SphericalLimitsData);
+	Initialize(CapsuleLimitsData);
+	Initialize(TaperedCapsuleLimitsData);
+	Initialize(BoxLimitsData);
+	Initialize(PlanarLimitsData);
+
 	for (auto& BoneConstraint : BoneConstraints)
 	{
 		BoneConstraint.InitializeBone(RequiredBones);
@@ -74,6 +82,39 @@ void FAnimNode_KawaiiPhysics::InitializeBoneReferences(const FBoneContainer& Req
 			Target.Bone.Initialize(RequiredBones);
 		}
 	}
+}
+
+int32 FAnimNode_KawaiiPhysics::CountAngleLimitForwardAxisMismatches() const
+{
+	if (PhysicsSettings.LimitAngleMode != EKawaiiPhysicsLimitAngleMode::PerAxis)
+	{
+		return 0;
+	}
+
+	int32 MismatchCount = 0;
+	for (const FKawaiiPhysicsModifyBone& Bone : ModifyBones)
+	{
+		// ダミーのポーズは前方軸から作られるため判定の意味がない
+		if (Bone.bDummy || !Bone.HasParent() || !IsAngleLimitTargetBone(Bone))
+		{
+			continue;
+		}
+
+		const FKawaiiPhysicsModifyBone& ParentBone = ModifyBones[GetAngleLimitParentIndex(Bone)];
+		// スカートや髪のように root から放射状に伸びる構成では、root 直下は前方軸と揃わないのが普通なので数えない
+		if (!ParentBone.HasParent())
+		{
+			continue;
+		}
+
+		const FVector PoseDirection = (Bone.PoseLocation - ParentBone.PoseLocation).GetSafeNormal();
+		if (!PoseDirection.IsNearlyZero() &&
+			!KawaiiPhysics::AngleLimit::IsForwardAxisAligned(ParentBone.PoseRotation, BoneForwardAxis, PoseDirection))
+		{
+			++MismatchCount;
+		}
+	}
+	return MismatchCount;
 }
 
 void FAnimNode_KawaiiPhysics::InitModifyBones(FComponentSpacePoseContext& Output, const FBoneContainer& BoneContainer)
@@ -137,6 +178,15 @@ void FAnimNode_KawaiiPhysics::InitModifyBones(FComponentSpacePoseContext& Output
 			             ? AdditionalRootBone.OverrideExcludeBones
 			             : ExcludeBones);
 	}
+	UpdateHasInterBoneDummies();
+}
+
+void FAnimNode_KawaiiPhysics::UpdateHasInterBoneDummies()
+{
+	bHasInterBoneDummies = ModifyBones.ContainsByPredicate([](const FKawaiiPhysicsModifyBone& Bone)
+	{
+		return Bone.bInterBoneDummy;
+	});
 }
 
 int32 FAnimNode_KawaiiPhysics::AddModifyBone(TArray<FKawaiiPhysicsModifyBone>& InModifyBones,
@@ -314,7 +364,7 @@ int32 FAnimNode_KawaiiPhysics::InsertInterBoneDummyBonesCore(TArray<FKawaiiPhysi
 		return EffectiveParentIndex;
 	}
 
-	// 最小配置数 = 指定数。bBoneSubdivisionCollisionOnly は積分挙動のみに作用し、配置数には影響しない。
+	// 最小配置数 = 指定数。bBoneSubdivisionCollisionOnly は配置数には影響しない。
 	// 0距離区間（座標が重なる実ボーン間）はダミーが同一点に乗るだけなので 0。
 	int32 EffectiveCount = (Distance > KINDA_SMALL_NUMBER) ? FMath::Clamp(BoneSubdivisionCount, 0, 10) : 0;
 
@@ -438,9 +488,17 @@ void FAnimNode_KawaiiPhysics::CalcBoneLength(FKawaiiPhysicsModifyBone& Bone,
 	{
 		if (!Bone.bDummy)
 		{
-			Bone.BoneLength = RefBonePose.IsValidIndex(Bone.BoneRef.BoneIndex)
-				                  ? RefBonePose[Bone.BoneRef.BoneIndex].GetLocation().Size()
-				                  : 0.0f;
+			if (InModifyBones[Bone.ParentIndex].bInterBoneDummy)
+			{
+				// 分割済みの実ボーンは最後のセグメント長を使い、LengthFromRoot の二重計上を防ぐ。
+				Bone.BoneLength = InModifyBones[Bone.ParentIndex].BoneLength;
+			}
+			else
+			{
+				Bone.BoneLength = RefBonePose.IsValidIndex(Bone.BoneRef.BoneIndex)
+					                  ? RefBonePose[Bone.BoneRef.BoneIndex].GetLocation().Size()
+					                  : 0.0f;
+			}
 		}
 		else if (!Bone.bInterBoneDummy)
 		{
@@ -546,7 +604,7 @@ void FAnimNode_KawaiiPhysics::UpdateModifyBonesPoseTransform(FComponentSpacePose
 			const auto CompactPoseIndex = Bone.BoneRef.GetCompactPoseIndex(BoneContainer);
 			if (CompactPoseIndex < 0)
 			{
-				// ボーンの位置・回転をリセットすると、スケルトンのLOD切り替え時に問題が起きることがある #44
+				// ボーンの位置・回転をリセットすると、スケルトンのLOD切り替え時に問題が起きることがある: https://github.com/pafuhana1213/KawaiiPhysics/issues/44
 				if (ResetBoneTransformWhenBoneNotFound)
 				{
 					Bone.PoseLocation = FVector::ZeroVector;
@@ -582,16 +640,86 @@ void FAnimNode_KawaiiPhysics::UpdateSkelCompMove(FComponentSpacePoseContext& Out
 	SkelCompMoveVector *= SkelCompMoveScale;
 	SkelCompMoveRotation = ComponentTransform.InverseTransformRotation(PreSkelCompTransform.GetRotation());
 
+	// 閾値は 1 フレームの移動量と比べる。SkelCompMoveVector / Rotation はステップが走らないフレームの移動を
+	// 繰り越した累積なので、TimeScale が小さいとふつうの移動でも閾値を超えてしまう
+	const FVector FrameMoveVector =
+		ComponentTransform.InverseTransformPosition(PrevFrameSkelCompTransform.GetLocation()) * SkelCompMoveScale;
+	const FQuat FrameMoveRotation = ComponentTransform.InverseTransformRotation(PrevFrameSkelCompTransform.GetRotation());
+
 	if (TeleportDistanceThreshold > 0 &&
-		SkelCompMoveVector.SizeSquared() > TeleportDistanceThreshold * TeleportDistanceThreshold)
+		FrameMoveVector.SizeSquared() > TeleportDistanceThreshold * TeleportDistanceThreshold)
 	{
 		TeleportType = ETeleportType::TeleportPhysics;
 	}
 
-	if (TeleportRotationThreshold > 0 &&
-		FMath::RadiansToDegrees(SkelCompMoveRotation.GetAngle()) > TeleportRotationThreshold)
+	if (TeleportRotationThreshold > 0)
 	{
-		TeleportType = ETeleportType::TeleportPhysics;
+		// q と -q は同じ回転。GetAngle() は 2*acos(W) なので、ヨーが ±180 度をまたいで Quat の符号が反転すると
+		// わずかな回転でも 360 度近くになる。|W| を使って常に短い側の角度で比べる
+		const double FrameMoveAngle = 2.0 * FMath::Acos(FMath::Min(FMath::Abs(static_cast<double>(FrameMoveRotation.W)), 1.0));
+		if (FMath::RadiansToDegrees(FrameMoveAngle) > TeleportRotationThreshold)
+		{
+			TeleportType = ETeleportType::TeleportPhysics;
+		}
+	}
+}
+
+void FAnimNode_KawaiiPhysics::AdvancePreSkelCompTransform(const FTransform& ComponentTransform,
+                                                          bool bTeleportedThisFrame)
+{
+	// テレポートと判定したフレームは SimulationSpace やサブステップ設定によらず Component 移動を全量破棄する。
+	// 消費割合だけ前進させると、未消費の残りが次フレームで閾値未満の通常移動として world move follow に適用されてしまう。
+	if (bTeleportedThisFrame)
+	{
+		PreSkelCompTransformConsumeFraction = 1.0f;
+	}
+
+	// サブステップで未消費の実時間がある場合、PreSkelCompTransform を消費割合だけ前進させ、
+	// 未適用のComponent移動を次にステップが走るフレームへ繰り越す（NumSteps==0 では割合0で据え置き）。
+	const float PreSkelCompConsumeFrac = FMath::Clamp(PreSkelCompTransformConsumeFraction, 0.0f, 1.0f);
+	if (PreSkelCompConsumeFrac >= 1.0f - KINDA_SMALL_NUMBER)
+	{
+		PreSkelCompTransform = ComponentTransform;
+	}
+	else
+	{
+		PreSkelCompTransform.SetLocation(
+			FMath::Lerp(PreSkelCompTransform.GetLocation(), ComponentTransform.GetLocation(), PreSkelCompConsumeFrac));
+		PreSkelCompTransform.SetRotation(
+			FQuat::Slerp(PreSkelCompTransform.GetRotation(), ComponentTransform.GetRotation(), PreSkelCompConsumeFrac).GetNormalized());
+		PreSkelCompTransform.SetScale3D(
+			FMath::Lerp(PreSkelCompTransform.GetScale3D(), ComponentTransform.GetScale3D(), PreSkelCompConsumeFrac));
+	}
+	PrevFrameSkelCompTransform = ComponentTransform;
+}
+
+FTransform FAnimNode_KawaiiPhysics::ComputeBaseBoneStepTransform(
+	const FTransform& Previous, const FTransform& Current, float Fraction)
+{
+	if (Fraction <= 0.0f)
+	{
+		return Previous;
+	}
+	if (Fraction >= 1.0f)
+	{
+		return Current;
+	}
+	FTransform Result;
+	Result.Blend(Previous, Current, Fraction);
+	return Result;
+}
+
+void FAnimNode_KawaiiPhysics::AdvanceBaseBoneConsumedTransform(
+	const FTransform& Current, float ConsumedFraction, bool bDiscard)
+{
+	if (bDiscard || ConsumedFraction >= 1.0f)
+	{
+		PrevBaseBoneSpace2ComponentSpace = Current;
+	}
+	else if (ConsumedFraction > 0.0f)
+	{
+		PrevBaseBoneSpace2ComponentSpace = ComputeBaseBoneStepTransform(
+			PrevBaseBoneSpace2ComponentSpace, Current, ConsumedFraction);
 	}
 }
 

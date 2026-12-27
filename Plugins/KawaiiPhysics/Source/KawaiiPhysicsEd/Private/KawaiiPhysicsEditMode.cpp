@@ -3,22 +3,22 @@
 #include "KawaiiPhysicsEditMode.h"
 #include "CanvasItem.h"
 #include "CanvasTypes.h"
+#include "DynamicMeshBuilder.h"
 #include "EditorModeManager.h"
 #include "EditorViewportClient.h"
 #include "Engine/Engine.h"
 #include "IPersonaPreviewScene.h"
 #include "KawaiiPhysics.h"
+#include "KawaiiPhysicsAngleLimit.h"
+#include "KawaiiPhysicsEditorSettings.h"
 #include "ExternalForces/KawaiiPhysicsExternalForce.h"
 #include "KawaiiPhysicsLimitsDataAsset.h"
+#include "KawaiiPhysicsSyncBonePreview.h"
 #include "ScopedTransaction.h"
 #include "SceneManagement.h"
+#include "SceneView.h"
 #include "Animation/DebugSkelMeshComponent.h"
 #include "Materials/MaterialInstanceDynamic.h"
-#include "PhysicsEngine/TaperedCapsuleElem.h"
-
-#if !UE_VERSION_OLDER_THAN(5, 6, 0)
-#include "SceneView.h"
-#endif
 
 #define LOCTEXT_NAMESPACE "KawaiiPhysicsEditMode"
 DEFINE_LOG_CATEGORY(LogKawaiiPhysics);
@@ -48,6 +48,298 @@ struct HKawaiiPhysicsHitProxy : HHitProxy
 
 IMPLEMENT_HIT_PROXY(HKawaiiPhysicsHitProxy, HHitProxy);
 
+namespace KawaiiPhysicsEditModePrivate
+{
+	// 色と不透明度の両方をパラメータで変えられるエンジンのマテリアル
+	const TCHAR* CollisionMaterialPath = TEXT("/Engine/EditorMaterials/PhAT_ElemSelectedMaterial.PhAT_ElemSelectedMaterial");
+	const FName CollisionMaterialColorName(TEXT("SelectionColor"));
+	const FName CollisionMaterialOpacityName(TEXT("Opacity"));
+
+	constexpr float PlanarLimitHalfSize = 200.0f;
+
+	// 回転体の断面点。NormalRadius / NormalZ は断面内の法線（半径方向・Z 成分）
+	struct FTaperedCapsuleProfilePoint
+	{
+		float Radius = 0.0f;
+		float Z = 0.0f;
+		float NormalRadius = 0.0f;
+		float NormalZ = 1.0f;
+	};
+
+	// Runtime solver の形状（+Z 側 Radius0 半球 → 両端の赤道を結ぶ円錐台 → -Z 側 Radius1 半球）を +Z 極から順に並べる
+	void BuildTaperedCapsuleSolverProfile(float Radius0, float Radius1, float Length,
+	                                      TArray<FTaperedCapsuleProfilePoint>& OutProfile)
+	{
+		constexpr int32 CapSegments = 6;
+		OutProfile.Reset(2 * CapSegments + 2);
+
+		const float HalfLength = Length * 0.5f;
+		// +Z 側 Radius0 半球（極 → 赤道の手前）
+		for (int32 Index = 0; Index < CapSegments; ++Index)
+		{
+			const float Angle = HALF_PI * static_cast<float>(Index) / static_cast<float>(CapSegments);
+			OutProfile.Add({Radius0 * FMath::Sin(Angle), HalfLength + Radius0 * FMath::Cos(Angle),
+			                FMath::Sin(Angle), FMath::Cos(Angle)});
+		}
+
+		// 側面: 両端の赤道を結ぶ円錐台（solver の LERP 半径と一致）。赤道の 2 点には側面の法線を持たせる
+		const FVector2f SideNormal = Length > KINDA_SMALL_NUMBER
+			? FVector2f(1.0f, (Radius1 - Radius0) / Length).GetSafeNormal()
+			: FVector2f(1.0f, 0.0f);
+		OutProfile.Add({Radius0, HalfLength, SideNormal.X, SideNormal.Y});
+		OutProfile.Add({Radius1, -HalfLength, SideNormal.X, SideNormal.Y});
+
+		// -Z 側 Radius1 半球（赤道の直後 → 極）
+		for (int32 Index = 1; Index <= CapSegments; ++Index)
+		{
+			const float Angle = HALF_PI + HALF_PI * static_cast<float>(Index) / static_cast<float>(CapSegments);
+			OutProfile.Add({Radius1 * FMath::Sin(Angle), -HalfLength + Radius1 * FMath::Cos(Angle),
+			                FMath::Sin(Angle), FMath::Cos(Angle)});
+		}
+	}
+
+	FLinearColor GetLimitAxisColor(const EAxis::Type Axis)
+	{
+		switch (Axis)
+		{
+		case EAxis::Y:
+			return FLinearColor::Green;
+		case EAxis::Z:
+			return FLinearColor::Blue;
+		default:
+			return FLinearColor::Red;
+		}
+	}
+
+	// solver と同じ境界計算から扇形を組む。ヒンジでは境界が線になり、平らな扇形として描かれる
+	// 回転軸は UE の軸色で描き、許容範囲の端に同じ色の点を置く。+ 側は大きな点、- 側は小さな点で回転の向きを示す
+	// 全方向へ動ける設定は境界が真逆の1点へ潰れるため、扇形の代わりに球で示す
+	void DrawPerAxisLimitShape(FPrimitiveDrawInterface* PDI, const FTransform& ApexToPreview,
+	                           const FQuat& ParentPoseRotation, const FVector& PoseDirection, const float Length,
+	                           const FKawaiiPhysicsPerAxisLimitAngle& Limit, const EBoneForwardAxis ForwardAxis)
+	{
+		using namespace KawaiiPhysics::AngleLimit;
+
+		constexpr int32 NumSegments = 48;
+		constexpr float AxisLineLengthRate = 0.5f;
+		constexpr float AxisLineThickness = 0.2f;
+		constexpr float MaxLimitPointSize = 8.0f;
+		constexpr float MinLimitPointSize = 4.0f;
+
+		const FSwingFrame Frame = MakeSwingFrame(ParentPoseRotation, ForwardAxis, PoseDirection);
+		const FSwingLimit SwingLimit = MakeSwingLimit(Limit, ForwardAxis);
+
+		if (IsUnlimited(SwingLimit))
+		{
+			DrawWireSphere(PDI, ApexToPreview.GetLocation(), FLinearColor::White, Length, NumSegments, SDPG_Foreground);
+		}
+		else
+		{
+			const FVector3f TangentX(Frame.AxisA);
+			const FVector3f TangentY(Frame.AxisB);
+
+			FDynamicMeshBuilder MeshBuilder(PDI->View->GetFeatureLevel());
+			MeshBuilder.ReserveVertices(NumSegments + 1);
+			MeshBuilder.ReserveTriangles(NumSegments);
+			MeshBuilder.AddVertex(FVector3f::ZeroVector, FVector2f::ZeroVector, TangentX, TangentY,
+			                      FVector3f(PoseDirection), FColor::White);
+
+			TArray<FVector, TInlineAllocator<NumSegments>> Boundary;
+			for (int32 Index = 0; Index < NumSegments; ++Index)
+			{
+				const FVector2f Swing = EvaluateLimitBoundary(SwingLimit, static_cast<float>(Index) / NumSegments);
+				const FVector Direction = ComposeSwing(Frame, PoseDirection, Swing);
+				Boundary.Add(Direction * Length);
+				MeshBuilder.AddVertex(FVector3f(Boundary.Last()), FVector2f::UnitVector, TangentX, TangentY,
+				                      FVector3f(Direction), FColor::White);
+			}
+
+			for (int32 Index = 0; Index < NumSegments; ++Index)
+			{
+				MeshBuilder.AddTriangle(0, Index + 1, (Index + 1) % NumSegments + 1);
+			}
+			MeshBuilder.Draw(PDI, ApexToPreview.ToMatrixWithScale(),
+			                 GEngine->ConstraintLimitMaterialPrismatic->GetRenderProxy(), SDPG_World, true, false);
+
+			for (int32 Index = 0; Index < NumSegments; ++Index)
+			{
+				PDI->DrawLine(ApexToPreview.TransformPosition(Boundary[Index]),
+				              ApexToPreview.TransformPosition(Boundary[(Index + 1) % NumSegments]),
+				              FLinearColor::White, SDPG_Foreground);
+			}
+		}
+
+		const auto DrawActiveAxis = [&](const EAxis::Type Axis, const FVector& RotationAxis, const float Min,
+		                                const float Max, const FVector2f& SwingDirection)
+		{
+			if (Max <= Min)
+			{
+				return; // ロックされた軸は回らないので描かない
+			}
+
+			const FLinearColor Color = GetLimitAxisColor(Axis);
+			const FVector AxisOffset = RotationAxis * Length * AxisLineLengthRate;
+			PDI->DrawLine(ApexToPreview.TransformPosition(-AxisOffset), ApexToPreview.TransformPosition(AxisOffset),
+			              Color, SDPG_Foreground, AxisLineThickness);
+
+			const auto DrawLimitPoint = [&](const float Angle, const float PointSize)
+			{
+				const FVector Direction = ComposeSwing(Frame, PoseDirection, SwingDirection * Angle);
+				PDI->DrawPoint(ApexToPreview.TransformPosition(Direction * Length), Color, PointSize, SDPG_Foreground);
+			};
+
+			if (Max > 0.0f)
+			{
+				DrawLimitPoint(Max, MaxLimitPointSize);
+			}
+			if (Min < 0.0f)
+			{
+				DrawLimitPoint(Min, MinLimitPointSize);
+			}
+		};
+
+		EAxis::Type AxisA;
+		EAxis::Type AxisB;
+		GetSwingAxes(ForwardAxis, AxisA, AxisB);
+		DrawActiveAxis(AxisA, Frame.AxisA, SwingLimit.MinA, SwingLimit.MaxA, FVector2f(1.0f, 0.0f));
+		DrawActiveAxis(AxisB, Frame.AxisB, SwingLimit.MinB, SwingLimit.MaxB, FVector2f(0.0f, 1.0f));
+	}
+
+	// FKTaperedCapsuleElem の描画は 2 球の接線 hull で、solver の LERP 近似より側面が太く見える。
+	// Edit Mode の表示を実際の衝突形状と一致させるため、solver と同じプロファイルから独自メッシュを組む
+	void DrawTaperedCapsuleSolverShape(FPrimitiveDrawInterface* PDI, FVector Location,
+	                                   const FQuat& Rotation, float Radius0, float Radius1, float Length,
+	                                   const FMaterialRenderProxy* MaterialProxy, const FHitProxyId HitProxyId,
+	                                   const FKawaiiPhysicsCollisionDrawStyle& Style)
+	{
+		// FTaperedCapsuleLimit::UsesSphereFallback と同条件。一方の端球が他方を包含する場合は大きい端球（Length 0）として描く
+		if (Length <= FMath::Abs(Radius0 - Radius1) + KINDA_SMALL_NUMBER)
+		{
+			const float SphereRadius = FMath::Max(Radius0, Radius1);
+			const float Direction = Radius0 >= Radius1 ? 1.0f : -1.0f;
+			Location += Rotation.GetAxisZ() * Length * 0.5f * Direction;
+			Radius0 = SphereRadius;
+			Radius1 = SphereRadius;
+			Length = 0.0f;
+		}
+
+		// プロファイルを Z 軸まわりに回して solid mesh を構築
+		constexpr int32 NumSides = 24;
+		TArray<FTaperedCapsuleProfilePoint> Profile;
+		BuildTaperedCapsuleSolverProfile(Radius0, Radius1, Length, Profile);
+
+		FDynamicMeshBuilder MeshBuilder(PDI->View->GetFeatureLevel());
+		MeshBuilder.ReserveVertices(Profile.Num() * NumSides);
+		MeshBuilder.ReserveTriangles((Profile.Num() - 1) * NumSides * 2);
+
+		for (int32 ProfileIndex = 0; ProfileIndex < Profile.Num(); ++ProfileIndex)
+		{
+			const FTaperedCapsuleProfilePoint& Point = Profile[ProfileIndex];
+			for (int32 SideIndex = 0; SideIndex < NumSides; ++SideIndex)
+			{
+				const float Angle = 2.0f * PI * static_cast<float>(SideIndex) / static_cast<float>(NumSides);
+				const float CosAngle = FMath::Cos(Angle);
+				const float SinAngle = FMath::Sin(Angle);
+				const FVector3f Position(Point.Radius * CosAngle, Point.Radius * SinAngle, Point.Z);
+				const FVector3f Tangent(-SinAngle, CosAngle, 0.0f);
+				const FVector3f Normal(Point.NormalRadius * CosAngle, Point.NormalRadius * SinAngle, Point.NormalZ);
+				const FVector3f TangentY = FVector3f::CrossProduct(Normal, Tangent);
+				MeshBuilder.AddVertex(Position, FVector2f(
+					static_cast<float>(SideIndex) / static_cast<float>(NumSides),
+					static_cast<float>(ProfileIndex) / static_cast<float>(Profile.Num() - 1)),
+					Tangent, TangentY, Normal, FColor::White);
+			}
+		}
+
+		for (int32 ProfileIndex = 0; ProfileIndex + 1 < Profile.Num(); ++ProfileIndex)
+		{
+			for (int32 SideIndex = 0; SideIndex < NumSides; ++SideIndex)
+			{
+				const int32 NextSide = (SideIndex + 1) % NumSides;
+				const int32 Top0 = ProfileIndex * NumSides + SideIndex;
+				const int32 Top1 = ProfileIndex * NumSides + NextSide;
+				const int32 Bottom0 = (ProfileIndex + 1) * NumSides + SideIndex;
+				const int32 Bottom1 = (ProfileIndex + 1) * NumSides + NextSide;
+				MeshBuilder.AddTriangle(Top0, Bottom0, Top1);
+				MeshBuilder.AddTriangle(Top1, Bottom0, Bottom1);
+			}
+		}
+
+		const FTransform ShapeTransform(Rotation, Location);
+		MeshBuilder.Draw(PDI, ShapeTransform.ToMatrixWithScale(), MaterialProxy, SDPG_World,
+		                 false, true, HitProxyId);
+
+		if (!Style.bDrawBorder)
+		{
+			return;
+		}
+
+		// ワイヤ: 緯線リング
+		for (int32 ProfileIndex = 0; ProfileIndex < Profile.Num(); ++ProfileIndex)
+		{
+			const FTaperedCapsuleProfilePoint& Point = Profile[ProfileIndex];
+			for (int32 SideIndex = 0; SideIndex < NumSides; ++SideIndex)
+			{
+				const int32 NextSide = (SideIndex + 1) % NumSides;
+				const float Angle0 = 2.0f * PI * static_cast<float>(SideIndex) / static_cast<float>(NumSides);
+				const float Angle1 = 2.0f * PI * static_cast<float>(NextSide) / static_cast<float>(NumSides);
+				const FVector Local0(Point.Radius * FMath::Cos(Angle0), Point.Radius * FMath::Sin(Angle0), Point.Z);
+				const FVector Local1(Point.Radius * FMath::Cos(Angle1), Point.Radius * FMath::Sin(Angle1), Point.Z);
+				PDI->DrawLine(ShapeTransform.TransformPosition(Local0), ShapeTransform.TransformPosition(Local1),
+				              Style.BorderColor, SDPG_World, Style.BorderThickness);
+			}
+		}
+
+		// ワイヤ: 90° ごとの経線
+		for (int32 SideIndex = 0; SideIndex < NumSides; SideIndex += NumSides / 4)
+		{
+			const float Angle = 2.0f * PI * static_cast<float>(SideIndex) / static_cast<float>(NumSides);
+			for (int32 ProfileIndex = 0; ProfileIndex + 1 < Profile.Num(); ++ProfileIndex)
+			{
+				const FTaperedCapsuleProfilePoint& Point0 = Profile[ProfileIndex];
+				const FTaperedCapsuleProfilePoint& Point1 = Profile[ProfileIndex + 1];
+				const FVector Local0(Point0.Radius * FMath::Cos(Angle), Point0.Radius * FMath::Sin(Angle), Point0.Z);
+				const FVector Local1(Point1.Radius * FMath::Cos(Angle), Point1.Radius * FMath::Sin(Angle), Point1.Z);
+				PDI->DrawLine(ShapeTransform.TransformPosition(Local0), ShapeTransform.TransformPosition(Local1),
+				              Style.BorderColor, SDPG_World, Style.BorderThickness);
+			}
+		}
+	}
+
+	void DrawPlanarLimitShape(FPrimitiveDrawInterface* PDI, const FMatrix& PlaneToWorld,
+	                          const FMaterialRenderProxy* MaterialProxy)
+	{
+		// ヒットテストは GetCollisionMaterialProxy と同じ理由で従来の描画のままにする
+		if (PDI->IsHitTesting())
+		{
+			DrawPlane10x10(PDI, PlaneToWorld, PlanarLimitHalfSize, FVector2D(0.0f, 0.0f), FVector2D(1.0f, 1.0f),
+			               MaterialProxy, SDPG_World);
+			return;
+		}
+
+		// コリジョンのマテリアルは片面なので、裏からも見えるようカリングを切った板で描く
+		// 法線をカメラ側へ向け、両面マテリアルと同じく裏から見ても同じ陰影にする
+		const bool bViewFromBack = FVector::DotProduct(PDI->View->ViewLocation - PlaneToWorld.GetOrigin(),
+		                                               PlaneToWorld.GetUnitAxis(EAxis::Z)) < 0.0;
+		const FVector3f TangentX(1.0f, 0.0f, 0.0f);
+		const FVector3f TangentY(0.0f, 1.0f, 0.0f);
+		const FVector3f Normal(0.0f, 0.0f, bViewFromBack ? -1.0f : 1.0f);
+
+		FDynamicMeshBuilder MeshBuilder(PDI->View->GetFeatureLevel());
+		MeshBuilder.AddVertex(FVector3f(-PlanarLimitHalfSize, -PlanarLimitHalfSize, 0.0f), FVector2f(0.0f, 0.0f),
+		                      TangentX, TangentY, Normal, FColor::White);
+		MeshBuilder.AddVertex(FVector3f(-PlanarLimitHalfSize, PlanarLimitHalfSize, 0.0f), FVector2f(0.0f, 1.0f),
+		                      TangentX, TangentY, Normal, FColor::White);
+		MeshBuilder.AddVertex(FVector3f(PlanarLimitHalfSize, PlanarLimitHalfSize, 0.0f), FVector2f(1.0f, 1.0f),
+		                      TangentX, TangentY, Normal, FColor::White);
+		MeshBuilder.AddVertex(FVector3f(PlanarLimitHalfSize, -PlanarLimitHalfSize, 0.0f), FVector2f(1.0f, 0.0f),
+		                      TangentX, TangentY, Normal, FColor::White);
+		MeshBuilder.AddTriangle(0, 1, 2);
+		MeshBuilder.AddTriangle(0, 2, 3);
+		MeshBuilder.Draw(PDI, PlaneToWorld, MaterialProxy, SDPG_World, true, false);
+	}
+} // namespace KawaiiPhysicsEditModePrivate
+
 
 FKawaiiPhysicsEditMode::FKawaiiPhysicsEditMode()
 	: RuntimeNode(nullptr)
@@ -59,6 +351,10 @@ FKawaiiPhysicsEditMode::FKawaiiPhysicsEditMode()
 
 void FKawaiiPhysicsEditMode::EnterMode(UAnimGraphNode_Base* InEditorNode, FAnimNode_Base* InRuntimeNode)
 {
+	// 複数ノード選択時、エンジンはノードの数だけEnterModeを呼ぶがExitModeは1回しか呼ばない。
+	// 前のノードへのbindを残すと、後でそのノードやアセットの変更通知が来たときに無効なポインタを参照するため、先に外す。
+	UnbindDelegates();
+
 	RuntimeNode = static_cast<FAnimNode_KawaiiPhysics*>(InRuntimeNode);
 	GraphNode = CastChecked<UAnimGraphNode_KawaiiPhysics>(InEditorNode);
 
@@ -72,44 +368,55 @@ void FKawaiiPhysicsEditMode::EnterMode(UAnimGraphNode_Base* InEditorNode, FAnimN
 	GraphNode->Node.BoneConstraintsData = RuntimeNode->BoneConstraintsData;
 	GraphNode->Node.MergedBoneConstraints = RuntimeNode->MergedBoneConstraints;
 
-	// SyncBone
-	GraphNode->Node.SyncBones = RuntimeNode->SyncBones;
+	// SyncBone：プレビュー用の値だけを写す。実行時は無効なターゲットを取り除いているので、
+	// 配列をまるごと写すと選択しただけでユーザーの設定が消える
+	KawaiiPhysicsSyncBonePreview::CopyPreviewValues(GraphNode->Node.SyncBones, RuntimeNode->SyncBones);
 
 	NodePropertyDelegateHandle = GraphNode->OnNodePropertyChanged().AddSP(
 		this, &FKawaiiPhysicsEditMode::OnExternalNodePropertyChange);
-	if (RuntimeNode->LimitsDataAsset)
-	{
-		LimitsDataAssetPropertyDelegateHandle =
-			RuntimeNode->LimitsDataAsset->OnLimitsChanged.AddRaw(
-				this, &FKawaiiPhysicsEditMode::OnLimitDataAssetPropertyChange);
-		BoundLimitsDataAsset = RuntimeNode->LimitsDataAsset;
-	}
+	BoundGraphNode = GraphNode;
+	RebindLimitsDataAsset(RuntimeNode->LimitsDataAsset);
 
-	UMaterialInterface* BaseElemSelectedMaterial = LoadObject<UMaterialInterface>(
-		nullptr, TEXT("/Engine/EditorMaterials/PhAT_UnselectedMaterial.PhAT_UnselectedMaterial"), nullptr,
-		LOAD_None, nullptr);
-	PhysicsAssetBodyMaterial = UMaterialInstanceDynamic::Create(
-		BaseElemSelectedMaterial, GetTransientPackage());
-	PhysicsAssetBodyMaterial->SetScalarParameterValue(TEXT("Opacity"), 0.2f);
+	UMaterialInterface* BaseCollisionMaterial = LoadObject<UMaterialInterface>(
+		nullptr, KawaiiPhysicsEditModePrivate::CollisionMaterialPath, nullptr, LOAD_None, nullptr);
+	CollisionMaterials.Reset();
+	for (const ECollisionLimitType LimitType : {
+		     ECollisionLimitType::Spherical, ECollisionLimitType::Capsule, ECollisionLimitType::TaperedCapsule,
+		     ECollisionLimitType::Box, ECollisionLimitType::Planar
+	     })
+	{
+		for (const ECollisionSourceType SourceType : {
+			     ECollisionSourceType::AnimNode, ECollisionSourceType::DataAsset, ECollisionSourceType::PhysicsAsset,
+			     ECollisionSourceType::Mirror
+		     })
+		{
+			CollisionMaterials.Add(FCollisionMaterialKey(LimitType, SourceType),
+			                       UMaterialInstanceDynamic::Create(BaseCollisionMaterial, GetTransientPackage()));
+		}
+	}
 
 	FAnimNodeEditMode::EnterMode(InEditorNode, InRuntimeNode);
 }
 
 void FKawaiiPhysicsEditMode::ExitMode()
 {
-	GraphNode->OnNodePropertyChanged().Remove(NodePropertyDelegateHandle);
-	// bind時のアセット基準で外す（実行中にLimitsDataAssetが差し替わっていても確実にRemoveできる）
-	if (UKawaiiPhysicsLimitsDataAsset* BoundAsset = BoundLimitsDataAsset.Get())
-	{
-		BoundAsset->OnLimitsChanged.Remove(LimitsDataAssetPropertyDelegateHandle);
-	}
-	BoundLimitsDataAsset = nullptr;
-	LimitsDataAssetPropertyDelegateHandle.Reset();
+	UnbindDelegates();
 
 	GraphNode = nullptr;
 	RuntimeNode = nullptr;
+	CollisionMaterials.Reset();
 
 	FAnimNodeEditMode::ExitMode();
+}
+
+void FKawaiiPhysicsEditMode::AddReferencedObjects(FReferenceCollector& Collector)
+{
+	FAnimNodeEditMode::AddReferencedObjects(Collector);
+
+	for (TPair<FCollisionMaterialKey, TObjectPtr<UMaterialInstanceDynamic>>& Pair : CollisionMaterials)
+	{
+		Collector.AddReferencedObject(Pair.Value);
+	}
 }
 
 void FKawaiiPhysicsEditMode::Render(const FSceneView* View, FViewport* Viewport, FPrimitiveDrawInterface* PDI)
@@ -125,6 +432,8 @@ void FKawaiiPhysicsEditMode::Render(const FSceneView* View, FViewport* Viewport,
 	if (SkelMeshComp && SkelMeshComp->GetSkeletalMeshAsset() && SkelMeshComp->GetSkeletalMeshAsset()->GetSkeleton() &&
 		FAnimWeight::IsRelevant(RuntimeNode->GetAlpha()) && RuntimeNode->IsRecentlyEvaluated())
 	{
+		UpdateCollisionMaterials();
+
 		RenderModifyBones(PDI);
 		RenderLimitAngle(PDI);
 		RenderSyncBone(PDI);
@@ -177,7 +486,8 @@ void FKawaiiPhysicsEditMode::RenderModifyBones(FPrimitiveDrawInterface* PDI) con
 	{
 		for (auto& Bone : RuntimeNode->ModifyBones)
 		{
-			FVector BoneLocation = Bone.Location;
+			// 固定サブステップ時も表示がメッシュと揃うよう、シミュレーション状態ではなく出力位置を描く
+			FVector BoneLocation = Bone.OutputLocation;
 			if (RuntimeNode->SimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace)
 			{
 				const FTransform& BaseBoneSpace2ComponentSpace = RuntimeNode->GetBaseBoneSpace2ComponentSpace();
@@ -196,7 +506,7 @@ void FKawaiiPhysicsEditMode::RenderModifyBones(FPrimitiveDrawInterface* PDI) con
 
 			for (const int32 ChildIndex : Bone.ChildIndices)
 			{
-				FVector ChildBoneLocation = RuntimeNode->ModifyBones[ChildIndex].Location;
+				FVector ChildBoneLocation = RuntimeNode->ModifyBones[ChildIndex].OutputLocation;
 				if (RuntimeNode->SimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace)
 				{
 					const FTransform& BaseBoneSpace2ComponentSpace = RuntimeNode->GetBaseBoneSpace2ComponentSpace();
@@ -214,25 +524,38 @@ void FKawaiiPhysicsEditMode::RenderLimitAngle(FPrimitiveDrawInterface* PDI) cons
 {
 	if (GraphNode->bEnableDebugDrawLimitAngle)
 	{
+		const FTransform SimToPreview = RuntimeNode->GetBaseBoneSpace2ComponentSpace();
+
 		for (auto& Bone : RuntimeNode->ModifyBones)
 		{
-			if (!Bone.bSkipSimulate && Bone.PhysicsSettings.LimitAngle > 0.0f && Bone.HasParent())
+			if (!Bone.HasParent() || !RuntimeNode->IsAngleLimitTargetBone(Bone))
 			{
-				FTransform BoneTransform = FTransform(Bone.PrevRotation, Bone.PrevLocation);
-				FTransform ParentBoneTransform = FTransform(RuntimeNode->ModifyBones[Bone.ParentIndex].PrevRotation,
-				                                            RuntimeNode->ModifyBones[Bone.ParentIndex].PrevLocation);
+				continue;
+			}
 
-				if (RuntimeNode->SimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace)
-				{
-					const FTransform& BaseBoneSpace2ComponentSpace = RuntimeNode->GetBaseBoneSpace2ComponentSpace();
-					BoneTransform = BoneTransform * BaseBoneSpace2ComponentSpace;
-					ParentBoneTransform = ParentBoneTransform * BaseBoneSpace2ComponentSpace;
-				}
+			const FKawaiiPhysicsModifyBone& ParentBone =
+				RuntimeNode->ModifyBones[RuntimeNode->GetAngleLimitParentIndex(Bone)];
+			const FVector PoseOffset = Bone.PoseLocation - ParentBone.PoseLocation;
+			const FVector PoseDirection = PoseOffset.GetSafeNormal();
+			if (PoseDirection.IsNearlyZero())
+			{
+				continue;
+			}
 
+			// 制限はポーズ方向を基準に判定されるので、シミュレーション後の方向ではなくポーズ方向へ描く
+			if (Bone.PhysicsSettings.LimitAngleMode == EKawaiiPhysicsLimitAngleMode::PerAxis)
+			{
+				KawaiiPhysicsEditModePrivate::DrawPerAxisLimitShape(PDI, FTransform(ParentBone.OutputLocation) * SimToPreview, ParentBone.PoseRotation,
+				                      PoseDirection, PoseOffset.Size(), Bone.PhysicsSettings.PerAxisLimitAngle,
+				                      RuntimeNode->BoneForwardAxis);
+			}
+			else if (Bone.PhysicsSettings.LimitAngle > 0.0f)
+			{
+				const FTransform ConeTransform =
+					FTransform(PoseDirection.Rotation(), ParentBone.OutputLocation) * SimToPreview;
 				const float Angle = FMath::DegreesToRadians(Bone.PhysicsSettings.LimitAngle);
-				DrawCone(PDI, FScaleMatrix(5.0f) * FTransform(
-					         (BoneTransform.GetLocation() - ParentBoneTransform.GetLocation()).Rotation(),
-					         ParentBoneTransform.GetLocation()).ToMatrixNoScale(),
+				// Per Axis と同じくボーン長で描き、チェーンの太さに埋もれないようにする
+				DrawCone(PDI, FScaleMatrix(PoseOffset.Size()) * ConeTransform.ToMatrixNoScale(),
 				         Angle,
 				         Angle, 24, true, FLinearColor::White,
 				         GEngine->ConstraintLimitMaterialPrismatic->GetRenderProxy(), SDPG_World);
@@ -322,12 +645,64 @@ void FKawaiiPhysicsEditMode::RenderSyncBone(FPrimitiveDrawInterface* PDI) const
 	}
 }
 
+void FKawaiiPhysicsEditMode::UpdateCollisionMaterials()
+{
+	const UKawaiiPhysicsEditorSettings* Settings = GetDefault<UKawaiiPhysicsEditorSettings>();
+	for (const TPair<FCollisionMaterialKey, TObjectPtr<UMaterialInstanceDynamic>>& Pair : CollisionMaterials)
+	{
+		const FLinearColor& Color = Settings->GetCollisionDrawStyle(Pair.Key.Key).GetColor(Pair.Key.Value);
+		Pair.Value->SetVectorParameterValue(KawaiiPhysicsEditModePrivate::CollisionMaterialColorName, Color);
+		Pair.Value->SetScalarParameterValue(KawaiiPhysicsEditModePrivate::CollisionMaterialOpacityName, Color.A);
+	}
+}
+
+const FMaterialRenderProxy* FKawaiiPhysicsEditMode::GetCollisionMaterialProxy(FPrimitiveDrawInterface* PDI,
+                                                                              const ECollisionLimitType LimitType,
+                                                                              const ECollisionSourceType SourceType) const
+{
+	// ヒットテストには色も不透明度も関係しない。クリック判定が変わらないよう従来のマテリアルで描く
+	// （ConstraintLimitMaterial はカメラ側へ押し出す WPO を持つ）。不透明度 0 でもクリックで選択できる
+	if (PDI->IsHitTesting() && SourceType != ECollisionSourceType::PhysicsAsset)
+	{
+		return GEngine->ConstraintLimitMaterialPrismatic->GetRenderProxy();
+	}
+
+	const TObjectPtr<UMaterialInstanceDynamic>* Material =
+		CollisionMaterials.Find(FCollisionMaterialKey(LimitType, SourceType));
+	return Material ? (*Material)->GetRenderProxy() : nullptr;
+}
+
+template <typename TLimit, typename TDrawLimit>
+void FKawaiiPhysicsEditMode::RenderLimitsPerSource(FPrimitiveDrawInterface* PDI, const ECollisionLimitType LimitType,
+                                                   const TArray<TLimit>& NodeLimits, const TArray<TLimit>& DataLimits,
+                                                   const TDrawLimit& DrawLimit) const
+{
+	for (int32 i = 0; i < NodeLimits.Num(); i++)
+	{
+		DrawLimit(NodeLimits[i], i, GetCollisionMaterialProxy(PDI, LimitType, ECollisionSourceType::AnimNode), true);
+	}
+
+	for (int32 i = 0; i < DataLimits.Num(); i++)
+	{
+		const ECollisionSourceType SourceType = DataLimits[i].SourceType;
+		if (SourceType == ECollisionSourceType::DataAsset || SourceType == ECollisionSourceType::PhysicsAsset ||
+			SourceType == ECollisionSourceType::Mirror)
+		{
+			// 直接編集できる DataAsset 由来だけクリックで選択でき、PhysicsAsset / Mirror 由来は表示のみ
+			DrawLimit(DataLimits[i], i, GetCollisionMaterialProxy(PDI, LimitType, SourceType),
+			          SourceType == ECollisionSourceType::DataAsset);
+		}
+	}
+}
+
 void FKawaiiPhysicsEditMode::RenderSphericalLimits(FPrimitiveDrawInterface* PDI) const
 {
 	if (!GraphNode->bEnableDebugDrawSphereLimit)
 	{
 		return;
 	}
+
+	const FKawaiiPhysicsCollisionDrawStyle& Style = GetDefault<UKawaiiPhysicsEditorSettings>()->Sphere;
 
 	auto DrawSphereLimit = [&](const auto& Sphere, int32 Index, const FMaterialRenderProxy* MaterialProxy, bool bUseHit)
 	{
@@ -347,39 +722,17 @@ void FKawaiiPhysicsEditMode::RenderSphericalLimits(FPrimitiveDrawInterface* PDI)
 				                 : nullptr);
 			DrawSphere(PDI, Location, FRotator::ZeroRotator, FVector(Sphere.Radius), 24, 6, MaterialProxy,
 			           SDPG_World);
-			DrawWireSphere(PDI, Location, FLinearColor::Black, Sphere.Radius, 24, SDPG_World);
+			if (Style.bDrawBorder)
+			{
+				DrawWireSphere(PDI, Location, Style.BorderColor, Sphere.Radius, 24, SDPG_World, Style.BorderThickness);
+			}
 			DrawCoordinateSystem(PDI, Location, Rotation.Rotator(), Sphere.Radius, SDPG_World + 1);
 			PDI->SetHitProxy(nullptr);
 		}
 	};
 
-	for (int32 i = 0; i < RuntimeNode->SphericalLimits.Num(); i++)
-	{
-		DrawSphereLimit(RuntimeNode->SphericalLimits[i], i,
-		                GEngine->ConstraintLimitMaterialPrismatic->GetRenderProxy(), true);
-	}
-
-	for (int32 i = 0; i < RuntimeNode->SphericalLimitsData.Num(); i++)
-	{
-		if (RuntimeNode->SphericalLimitsData[i].SourceType == ECollisionSourceType::DataAsset)
-		{
-			DrawSphereLimit(RuntimeNode->SphericalLimitsData[i], i,
-			                GEngine->ConstraintLimitMaterialZ->GetRenderProxy(), true);
-		}
-		else if (RuntimeNode->SphericalLimitsData[i].SourceType == ECollisionSourceType::PhysicsAsset)
-		{
-			if (PhysicsAssetBodyMaterial->IsValidLowLevel())
-			{
-				DrawSphereLimit(RuntimeNode->SphericalLimitsData[i], i, PhysicsAssetBodyMaterial->GetRenderProxy(),
-				                false);
-			}
-		}
-		else if (RuntimeNode->SphericalLimitsData[i].SourceType == ECollisionSourceType::Mirror)
-		{
-			DrawSphereLimit(RuntimeNode->SphericalLimitsData[i], i,
-			                GEngine->ConstraintLimitMaterialX->GetRenderProxy(), false);
-		}
-	}
+	RenderLimitsPerSource(PDI, ECollisionLimitType::Spherical, RuntimeNode->SphericalLimits,
+	                      RuntimeNode->SphericalLimitsData, DrawSphereLimit);
 }
 
 void FKawaiiPhysicsEditMode::RenderCapsuleLimit(FPrimitiveDrawInterface* PDI) const
@@ -388,6 +741,8 @@ void FKawaiiPhysicsEditMode::RenderCapsuleLimit(FPrimitiveDrawInterface* PDI) co
 	{
 		return;
 	}
+
+	const FKawaiiPhysicsCollisionDrawStyle& Style = GetDefault<UKawaiiPhysicsEditorSettings>()->Capsule;
 
 	auto DrawCapsule = [&](const auto& Capsule, int32 Index, const FMaterialRenderProxy* MaterialProxy,
 	                       bool bUseHit)
@@ -417,39 +772,18 @@ void FKawaiiPhysicsEditMode::RenderCapsuleLimit(FPrimitiveDrawInterface* PDI) co
 			           FVector(Capsule.Radius), 24, 6, MaterialProxy, SDPG_World);
 			DrawSphere(PDI, Location - ZAxis * Capsule.Length * 0.5f, Rotation.Rotator(),
 			           FVector(Capsule.Radius), 24, 6, MaterialProxy, SDPG_World);
-			DrawWireCapsule(PDI, Location, XAxis, YAxis, ZAxis, FLinearColor::Black, Capsule.Radius,
-			                0.5f * Capsule.Length + Capsule.Radius, 25, SDPG_World);
+			if (Style.bDrawBorder)
+			{
+				DrawWireCapsule(PDI, Location, XAxis, YAxis, ZAxis, Style.BorderColor, Capsule.Radius,
+				                0.5f * Capsule.Length + Capsule.Radius, 25, SDPG_World, Style.BorderThickness);
+			}
 			DrawCoordinateSystem(PDI, Location, Rotation.Rotator(), Capsule.Radius, SDPG_World + 1);
 			PDI->SetHitProxy(nullptr);
 		}
 	};
 
-	for (int32 i = 0; i < RuntimeNode->CapsuleLimits.Num(); i++)
-	{
-		DrawCapsule(RuntimeNode->CapsuleLimits[i], i, GEngine->ConstraintLimitMaterialPrismatic->GetRenderProxy(),
-		            true);
-	}
-
-	for (int32 i = 0; i < RuntimeNode->CapsuleLimitsData.Num(); i++)
-	{
-		if (RuntimeNode->CapsuleLimitsData[i].SourceType == ECollisionSourceType::DataAsset)
-		{
-			DrawCapsule(RuntimeNode->CapsuleLimitsData[i], i,
-			            GEngine->ConstraintLimitMaterialZ->GetRenderProxy(), true);
-		}
-		else if (RuntimeNode->CapsuleLimitsData[i].SourceType == ECollisionSourceType::PhysicsAsset)
-		{
-			if (PhysicsAssetBodyMaterial->IsValidLowLevel())
-			{
-				DrawCapsule(RuntimeNode->CapsuleLimitsData[i], i, PhysicsAssetBodyMaterial->GetRenderProxy(), false);
-			}
-		}
-		else if (RuntimeNode->CapsuleLimitsData[i].SourceType == ECollisionSourceType::Mirror)
-		{
-			DrawCapsule(RuntimeNode->CapsuleLimitsData[i], i,
-			            GEngine->ConstraintLimitMaterialX->GetRenderProxy(), false);
-		}
-	}
+	RenderLimitsPerSource(PDI, ECollisionLimitType::Capsule, RuntimeNode->CapsuleLimits,
+	                      RuntimeNode->CapsuleLimitsData, DrawCapsule);
 }
 
 void FKawaiiPhysicsEditMode::RenderTaperedCapsuleLimit(FPrimitiveDrawInterface* PDI) const
@@ -459,10 +793,13 @@ void FKawaiiPhysicsEditMode::RenderTaperedCapsuleLimit(FPrimitiveDrawInterface* 
 		return;
 	}
 
+	const FKawaiiPhysicsCollisionDrawStyle& Style = GetDefault<UKawaiiPhysicsEditorSettings>()->TaperedCapsule;
+
 	auto DrawTaperedCapsule = [&](const auto& TaperedCapsule, int32 Index, const FMaterialRenderProxy* MaterialProxy,
 	                              bool bUseHit)
 	{
-		if (TaperedCapsule.bEnable && (TaperedCapsule.Radius0 > 0 || TaperedCapsule.Radius1 > 0))
+		if (TaperedCapsule.bEnable &&
+		    (TaperedCapsule.GetClampedRadius0() > 0 || TaperedCapsule.GetClampedRadius1() > 0))
 		{
 			FVector Location = TaperedCapsule.Location;
 			FQuat Rotation = TaperedCapsule.Rotation;
@@ -473,49 +810,25 @@ void FKawaiiPhysicsEditMode::RenderTaperedCapsuleLimit(FPrimitiveDrawInterface* 
 				Rotation = BaseBoneSpace2ComponentSpace.TransformRotation(Rotation);
 			}
 
-			PDI->SetHitProxy(bUseHit
-				                 ? new HKawaiiPhysicsHitProxy(ECollisionLimitType::TaperedCapsule, Index,
-				                                              TaperedCapsule.SourceType)
-				                 : nullptr);
+			// HitProxy は直接編集できる source（ノード直下 / DataAsset）だけに持たせ、PhysicsAsset / Mirror 由来は表示のみ
+			HKawaiiPhysicsHitProxy* HitProxy = bUseHit
+				                                      ? new HKawaiiPhysicsHitProxy(
+					                                      ECollisionLimitType::TaperedCapsule, Index,
+					                                      TaperedCapsule.SourceType)
+				                                      : nullptr;
+			PDI->SetHitProxy(HitProxy);
 
-			const FKTaperedCapsuleElem TaperedCapsuleElem(
-				TaperedCapsule.Radius0, TaperedCapsule.Radius1, TaperedCapsule.Length);
-			const FTransform ElemTM(Rotation, Location);
-			TaperedCapsuleElem.DrawElemSolid(PDI, ElemTM, 1.0f, MaterialProxy);
-			TaperedCapsuleElem.DrawElemWire(PDI, ElemTM, 1.0f, FColor::Black);
+			KawaiiPhysicsEditModePrivate::DrawTaperedCapsuleSolverShape(PDI, Location, Rotation, TaperedCapsule.GetClampedRadius0(),
+			                               TaperedCapsule.GetClampedRadius1(), TaperedCapsule.GetEffectiveLength(), MaterialProxy,
+			                               HitProxy ? HitProxy->Id : FHitProxyId(), Style);
 			DrawCoordinateSystem(PDI, Location, Rotation.Rotator(),
-			                     FMath::Max(TaperedCapsule.Radius0, TaperedCapsule.Radius1), SDPG_World + 1);
+			                     TaperedCapsule.GetFallbackSphereRadius(), SDPG_World + 1);
 			PDI->SetHitProxy(nullptr);
 		}
 	};
 
-	for (int32 i = 0; i < RuntimeNode->TaperedCapsuleLimits.Num(); i++)
-	{
-		DrawTaperedCapsule(RuntimeNode->TaperedCapsuleLimits[i], i,
-		                   GEngine->ConstraintLimitMaterialPrismatic->GetRenderProxy(), true);
-	}
-
-	for (int32 i = 0; i < RuntimeNode->TaperedCapsuleLimitsData.Num(); i++)
-	{
-		if (RuntimeNode->TaperedCapsuleLimitsData[i].SourceType == ECollisionSourceType::DataAsset)
-		{
-			DrawTaperedCapsule(RuntimeNode->TaperedCapsuleLimitsData[i], i,
-			                   GEngine->ConstraintLimitMaterialZ->GetRenderProxy(), true);
-		}
-		else if (RuntimeNode->TaperedCapsuleLimitsData[i].SourceType == ECollisionSourceType::PhysicsAsset)
-		{
-			if (PhysicsAssetBodyMaterial->IsValidLowLevel())
-			{
-				DrawTaperedCapsule(RuntimeNode->TaperedCapsuleLimitsData[i], i,
-				                   PhysicsAssetBodyMaterial->GetRenderProxy(), false);
-			}
-		}
-		else if (RuntimeNode->TaperedCapsuleLimitsData[i].SourceType == ECollisionSourceType::Mirror)
-		{
-			DrawTaperedCapsule(RuntimeNode->TaperedCapsuleLimitsData[i], i,
-			                   GEngine->ConstraintLimitMaterialX->GetRenderProxy(), false);
-		}
-	}
+	RenderLimitsPerSource(PDI, ECollisionLimitType::TaperedCapsule, RuntimeNode->TaperedCapsuleLimits,
+	                      RuntimeNode->TaperedCapsuleLimitsData, DrawTaperedCapsule);
 }
 
 void FKawaiiPhysicsEditMode::RenderBoxLimit(FPrimitiveDrawInterface* PDI) const
@@ -525,10 +838,12 @@ void FKawaiiPhysicsEditMode::RenderBoxLimit(FPrimitiveDrawInterface* PDI) const
 		return;
 	}
 
-	auto DrawBoxLimit = [&](const auto& Box, int32 Index, const FMaterialRenderProxy* MaterialProxy,
-	                        bool bUseHit = true)
+	const FKawaiiPhysicsCollisionDrawStyle& Style = GetDefault<UKawaiiPhysicsEditorSettings>()->Box;
+
+	auto DrawBoxLimit = [&](const auto& Box, int32 Index, const FMaterialRenderProxy* MaterialProxy, bool bUseHit)
 	{
-		if (Box.bEnable && Box.Extent.Size() > 0)
+		const FVector ClampedExtent = Box.GetClampedExtent();
+		if (Box.bEnable && ClampedExtent.SizeSquared() > 0)
 		{
 			FTransform BoxTransform(Box.Rotation, Box.Location);
 			if (RuntimeNode->SimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace)
@@ -541,97 +856,61 @@ void FKawaiiPhysicsEditMode::RenderBoxLimit(FPrimitiveDrawInterface* PDI) const
 				                 ? new HKawaiiPhysicsHitProxy(ECollisionLimitType::Box, Index, Box.SourceType)
 				                 : nullptr);
 
-			DrawBox(PDI, BoxTransform.ToMatrixWithScale(), Box.Extent, MaterialProxy, SDPG_World);
-			DrawWireBox(PDI, BoxTransform.ToMatrixWithScale(), FBox(-Box.Extent, Box.Extent), FLinearColor::Black,
-			            SDPG_World);
-			DrawCoordinateSystem(PDI, BoxTransform.GetLocation(), BoxTransform.Rotator(), Box.Extent.Size(),
+			DrawBox(PDI, BoxTransform.ToMatrixWithScale(), ClampedExtent, MaterialProxy, SDPG_World);
+			if (Style.bDrawBorder)
+			{
+				DrawWireBox(PDI, BoxTransform.ToMatrixWithScale(), FBox(-ClampedExtent, ClampedExtent), Style.BorderColor,
+				            SDPG_World, Style.BorderThickness);
+			}
+			DrawCoordinateSystem(PDI, BoxTransform.GetLocation(), BoxTransform.Rotator(), ClampedExtent.Size(),
 			                     SDPG_World + 1);
 			PDI->SetHitProxy(nullptr);
 		}
 	};
 
-	for (int32 i = 0; i < RuntimeNode->BoxLimits.Num(); i++)
-	{
-		DrawBoxLimit(RuntimeNode->BoxLimits[i], i,
-		             GEngine->ConstraintLimitMaterialPrismatic->GetRenderProxy());
-	}
-
-	for (int32 i = 0; i < RuntimeNode->BoxLimitsData.Num(); i++)
-	{
-		if (RuntimeNode->BoxLimitsData[i].SourceType == ECollisionSourceType::DataAsset)
-		{
-			DrawBoxLimit(RuntimeNode->BoxLimitsData[i], i,
-			             GEngine->ConstraintLimitMaterialZ->GetRenderProxy());
-		}
-		else if (RuntimeNode->BoxLimitsData[i].SourceType == ECollisionSourceType::PhysicsAsset)
-		{
-			if (PhysicsAssetBodyMaterial->IsValidLowLevel())
-			{
-				DrawBoxLimit(RuntimeNode->BoxLimitsData[i], i, PhysicsAssetBodyMaterial->GetRenderProxy(), false);
-			}
-		}
-		else if (RuntimeNode->BoxLimitsData[i].SourceType == ECollisionSourceType::Mirror)
-		{
-			DrawBoxLimit(RuntimeNode->BoxLimitsData[i], i,
-			             GEngine->ConstraintLimitMaterialX->GetRenderProxy(), false);
-		}
-	}
+	RenderLimitsPerSource(PDI, ECollisionLimitType::Box, RuntimeNode->BoxLimits, RuntimeNode->BoxLimitsData,
+	                      DrawBoxLimit);
 }
 
 void FKawaiiPhysicsEditMode::RenderPlanarLimit(FPrimitiveDrawInterface* PDI) const
 {
-	if (GraphNode->bEnableDebugDrawPlanarLimit)
+	if (!GraphNode->bEnableDebugDrawPlanarLimit)
 	{
-		auto DrawPlanarLimit = [&](const auto& Plane, int32 Index, const FMaterialRenderProxy* MaterialProxy,
-		                           bool bUseHit = true)
-		{
-			FTransform PlaneTransform(Plane.Rotation, Plane.Location);
-			if (RuntimeNode->SimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace)
-			{
-				const FTransform& BaseBoneSpace2ComponentSpace = RuntimeNode->GetBaseBoneSpace2ComponentSpace();
-				PlaneTransform = PlaneTransform * BaseBoneSpace2ComponentSpace;
-			}
-			PlaneTransform.NormalizeRotation();
-
-			PDI->SetHitProxy(bUseHit
-				                 ? new HKawaiiPhysicsHitProxy(ECollisionLimitType::Planar, Index, Plane.SourceType)
-				                 : nullptr);
-
-			DrawPlane10x10(PDI, PlaneTransform.ToMatrixWithScale(), 200.0f, FVector2D(0.0f, 0.0f),
-			               FVector2D(1.0f, 1.0f), MaterialProxy, SDPG_World);
-			DrawDirectionalArrow(PDI, FRotationMatrix(FRotator(90.0f, 0.0f, 0.0f)) * PlaneTransform.ToMatrixWithScale(),
-			                     FLinearColor::Blue, 50.0f, 20.0f, SDPG_Foreground, 0.5f);
-			PDI->SetHitProxy(nullptr);
-		};
-
-		for (int32 i = 0; i < RuntimeNode->PlanarLimits.Num(); i++)
-		{
-			DrawPlanarLimit(RuntimeNode->PlanarLimits[i], i,
-			                GEngine->ConstraintLimitMaterialPrismatic->GetRenderProxy());
-		}
-
-		for (int32 i = 0; i < RuntimeNode->PlanarLimitsData.Num(); i++)
-		{
-			if (RuntimeNode->PlanarLimitsData[i].SourceType == ECollisionSourceType::DataAsset)
-			{
-				DrawPlanarLimit(RuntimeNode->PlanarLimitsData[i], i,
-				                GEngine->ConstraintLimitMaterialZ->GetRenderProxy());
-			}
-			else if (RuntimeNode->PlanarLimitsData[i].SourceType == ECollisionSourceType::PhysicsAsset)
-			{
-				if (PhysicsAssetBodyMaterial->IsValidLowLevel())
-				{
-					DrawPlanarLimit(RuntimeNode->PlanarLimitsData[i], i,
-					                PhysicsAssetBodyMaterial->GetRenderProxy(), false);
-				}
-			}
-			else if (RuntimeNode->PlanarLimitsData[i].SourceType == ECollisionSourceType::Mirror)
-			{
-				DrawPlanarLimit(RuntimeNode->PlanarLimitsData[i], i,
-				                GEngine->ConstraintLimitMaterialX->GetRenderProxy(), false);
-			}
-		}
+		return;
 	}
+
+	const FKawaiiPhysicsCollisionDrawStyle& Style = GetDefault<UKawaiiPhysicsEditorSettings>()->Planar;
+
+	auto DrawPlanarLimit = [&](const auto& Plane, int32 Index, const FMaterialRenderProxy* MaterialProxy, bool bUseHit)
+	{
+		FTransform PlaneTransform(Plane.Rotation, Plane.Location);
+		if (RuntimeNode->SimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace)
+		{
+			const FTransform& BaseBoneSpace2ComponentSpace = RuntimeNode->GetBaseBoneSpace2ComponentSpace();
+			PlaneTransform = PlaneTransform * BaseBoneSpace2ComponentSpace;
+		}
+		PlaneTransform.NormalizeRotation();
+
+		PDI->SetHitProxy(bUseHit
+			                 ? new HKawaiiPhysicsHitProxy(ECollisionLimitType::Planar, Index, Plane.SourceType)
+			                 : nullptr);
+
+		const FMatrix PlaneToWorld = PlaneTransform.ToMatrixWithScale();
+		KawaiiPhysicsEditModePrivate::DrawPlanarLimitShape(PDI, PlaneToWorld, MaterialProxy);
+		if (Style.bDrawBorder)
+		{
+			const FVector HalfSize(KawaiiPhysicsEditModePrivate::PlanarLimitHalfSize,
+			                       KawaiiPhysicsEditModePrivate::PlanarLimitHalfSize, 0.0f);
+			DrawWireBox(PDI, PlaneToWorld, FBox(-HalfSize, HalfSize), Style.BorderColor, SDPG_World,
+			            Style.BorderThickness);
+		}
+		DrawDirectionalArrow(PDI, FRotationMatrix(FRotator(90.0f, 0.0f, 0.0f)) * PlaneToWorld,
+		                     FLinearColor::Blue, 50.0f, 20.0f, SDPG_Foreground, 0.5f);
+		PDI->SetHitProxy(nullptr);
+	};
+
+	RenderLimitsPerSource(PDI, ECollisionLimitType::Planar, RuntimeNode->PlanarLimits, RuntimeNode->PlanarLimitsData,
+	                      DrawPlanarLimit);
 }
 
 void FKawaiiPhysicsEditMode::RenderBoneConstraint(FPrimitiveDrawInterface* PDI) const
@@ -646,10 +925,10 @@ void FKawaiiPhysicsEditMode::RenderBoneConstraint(FPrimitiveDrawInterface* PDI) 
 			{
 				FTransform BoneTransform1 = FTransform(
 					RuntimeNode->ModifyBones[BoneConstraint.ModifyBoneIndex1].PrevRotation,
-					RuntimeNode->ModifyBones[BoneConstraint.ModifyBoneIndex1].PrevLocation);
+					RuntimeNode->ModifyBones[BoneConstraint.ModifyBoneIndex1].OutputLocation);
 				FTransform BoneTransform2 = FTransform(
 					RuntimeNode->ModifyBones[BoneConstraint.ModifyBoneIndex2].PrevRotation,
-					RuntimeNode->ModifyBones[BoneConstraint.ModifyBoneIndex2].PrevLocation);
+					RuntimeNode->ModifyBones[BoneConstraint.ModifyBoneIndex2].OutputLocation);
 
 				if (RuntimeNode->SimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace)
 				{
@@ -708,7 +987,8 @@ FVector FKawaiiPhysicsEditMode::GetWidgetLocation(ECollisionLimitType CollisionT
 
 	if (const FCollisionLimitBase* Collision = GetSelectCollisionLimitRuntime())
 	{
-		return Collision->Location;
+		// Location はシミュレーション空間の値なので、描画と同じく Component Space へ戻す（BaseBoneSpace 以外は Identity）
+		return RuntimeNode->GetBaseBoneSpace2ComponentSpace().TransformPosition(Collision->Location);
 	}
 
 	return GetAnimPreviewScene().GetPreviewMeshComponent()->GetComponentLocation();
@@ -729,7 +1009,7 @@ bool FKawaiiPhysicsEditMode::GetCustomDrawingCoordinateSystem(FMatrix& InMatrix,
 	FQuat Rotation = FQuat::Identity;
 	if (FCollisionLimitBase* Collision = GetSelectCollisionLimitRuntime())
 	{
-		Rotation = Collision->Rotation;
+		Rotation = RuntimeNode->GetBaseBoneSpace2ComponentSpace().TransformRotation(Collision->Rotation);
 	}
 
 	InMatrix = FTransform(Rotation).ToMatrixNoScale();
@@ -991,25 +1271,50 @@ void FKawaiiPhysicsEditMode::OnExternalNodePropertyChange(FPropertyChangedEvent&
 	if (InPropertyEvent.Property &&
 		InPropertyEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, LimitsDataAsset))
 	{
-		// LimitsDataAsset差し替え時は旧アセットのdelegateを外してから新アセットへbindし直す（多重bind/解放後通知を防ぐ）
-		if (UKawaiiPhysicsLimitsDataAsset* OldAsset = BoundLimitsDataAsset.Get())
-		{
-			OldAsset->OnLimitsChanged.Remove(LimitsDataAssetPropertyDelegateHandle);
-		}
-		LimitsDataAssetPropertyDelegateHandle.Reset();
-		BoundLimitsDataAsset = nullptr;
-
-		if (RuntimeNode->LimitsDataAsset)
-		{
-			LimitsDataAssetPropertyDelegateHandle = RuntimeNode->LimitsDataAsset->OnLimitsChanged.AddRaw(
-				this, &FKawaiiPhysicsEditMode::OnLimitDataAssetPropertyChange);
-			BoundLimitsDataAsset = RuntimeNode->LimitsDataAsset;
-		}
+		// LimitsDataAsset差し替え時は旧アセットのdelegateを外してから新アセットへbindし直す（多重bind/解放後通知を防ぐ）。
+		// この通知はグラフノードの PostEditChangeProperty から来て、プレビュー（RuntimeNode）へのコピーはその後なので、
+		// 新しいアセットはグラフノード側から取る（RuntimeNode はまだ旧アセットを指している）
+		RebindLimitsDataAsset(GraphNode ? GraphNode->Node.LimitsDataAsset.Get() : nullptr);
 	}
+}
+
+void FKawaiiPhysicsEditMode::RebindLimitsDataAsset(UKawaiiPhysicsLimitsDataAsset* NewAsset)
+{
+	// bind時のアセット基準で外す（実行中にLimitsDataAssetが差し替わっていても確実にRemoveできる）
+	if (UKawaiiPhysicsLimitsDataAsset* OldAsset = BoundLimitsDataAsset.Get())
+	{
+		OldAsset->OnLimitsChanged.Remove(LimitsDataAssetPropertyDelegateHandle);
+	}
+	LimitsDataAssetPropertyDelegateHandle.Reset();
+	BoundLimitsDataAsset = nullptr;
+
+	if (NewAsset)
+	{
+		LimitsDataAssetPropertyDelegateHandle = NewAsset->OnLimitsChanged.AddSP(
+			this, &FKawaiiPhysicsEditMode::OnLimitDataAssetPropertyChange);
+		BoundLimitsDataAsset = NewAsset;
+	}
+}
+
+void FKawaiiPhysicsEditMode::UnbindDelegates()
+{
+	if (UAnimGraphNode_KawaiiPhysics* OldGraphNode = BoundGraphNode.Get())
+	{
+		OldGraphNode->OnNodePropertyChanged().Remove(NodePropertyDelegateHandle);
+	}
+	NodePropertyDelegateHandle.Reset();
+	BoundGraphNode = nullptr;
+
+	RebindLimitsDataAsset(nullptr);
 }
 
 void FKawaiiPhysicsEditMode::OnLimitDataAssetPropertyChange(FPropertyChangedEvent& InPropertyEvent)
 {
+	if (!GraphNode || !RuntimeNode)
+	{
+		return;
+	}
+
 	GraphNode->Node.SphericalLimitsData = RuntimeNode->SphericalLimitsData;
 	GraphNode->Node.CapsuleLimitsData = RuntimeNode->CapsuleLimitsData;
 	GraphNode->Node.TaperedCapsuleLimitsData = RuntimeNode->TaperedCapsuleLimitsData;
@@ -1425,6 +1730,15 @@ void FKawaiiPhysicsEditMode::DrawHUD(FEditorViewportClient* ViewportClient, FVie
 	}
 	DrawTextItem(FText::FromString(CollisionDebugInfo), Canvas, XOffset, DrawPositionY, FontHeight);
 
+	if (const int32 ForwardAxisMismatchCount = RuntimeNode->CountAngleLimitForwardAxisMismatches())
+	{
+		DrawTextItem(
+			FText::Format(LOCTEXT("PerAxisLimitForwardAxisMismatch",
+			                      "Per Axis Limit: {0} bone(s) are more than 45 degrees off Bone Forward Axis. X/Y/Z may not match the parent bone's local axes"),
+			              ForwardAxisMismatchCount),
+			Canvas, XOffset, DrawPositionY, FontHeight);
+	}
+
 	const UDebugSkelMeshComponent* PreviewMeshComponent = GetAnimPreviewScene().GetPreviewMeshComponent();
 	if (GraphNode->bEnableDebugBoneLengthRate)
 	{
@@ -1432,7 +1746,7 @@ void FKawaiiPhysicsEditMode::DrawHUD(FEditorViewportClient* ViewportClient, FVie
 		{
 			for (auto& Bone : RuntimeNode->ModifyBones)
 			{
-				FVector BoneLocation = Bone.Location;
+				FVector BoneLocation = Bone.OutputLocation;
 				if (RuntimeNode->SimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace)
 				{
 					const FTransform& BaseBoneSpace2ComponentSpace = RuntimeNode->GetBaseBoneSpace2ComponentSpace();

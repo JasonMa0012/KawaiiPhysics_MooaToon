@@ -17,6 +17,7 @@
 #include "Runtime/Launch/Resources/Version.h"
 #include "SceneInterface.h"
 #include "PhysicsEngine/PhysicsAsset.h"
+#include "Animation/MirrorDataTable.h"
 #include "Engine/World.h"
 #include "PhysicsEngine/PhysicsSettings.h"
 #include "Components/SkeletalMeshComponent.h"
@@ -38,14 +39,21 @@
 #include "KawaiiPhysics.h"
 #include "AnimNode_KawaiiPhysicsInternal.h"
 #include "KawaiiPhysicsNodeWarning.h"
+#include "Misc/ScopeExit.h"
 
 #include <atomic>
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(AnimNode_KawaiiPhysics)
 
-namespace
+CSV_DEFINE_CATEGORY_MODULE(KAWAIIPHYSICS_API, KawaiiPhysics, true);
+
+#if KAWAIIPHYSICS_CSV_STATS
+std::atomic<bool> GKawaiiPhysicsCsvCapturing{false};
+#endif
+
+namespace AnimNodeKawaiiPhysicsPrivate
 {
-	void DropOldestPendingTransientForceIfFull(FKawaiiPhysicsTransientForceQueue& Queue, const bool bAppendingGust)
+	static void DropOldestPendingTransientForceIfFull(FKawaiiPhysicsTransientForceQueue& Queue, const bool bAppendingGust)
 	{
 		if (Queue.PendingForces.Num() + Queue.PendingGusts.Num() < FAnimNode_KawaiiPhysics::MaxTransientExternalForces)
 		{
@@ -76,7 +84,34 @@ namespace
 			}
 		}
 	}
-}
+
+#if WITH_EDITOR
+	// 構築時に使った拘束（ノードの設定、アセットの設定、自動生成分の順に並ぶ）が、アセットの今の内容と違うか。
+	// 構築のたびに変わる番号や長さは比べない
+	static bool HasBoneConstraintsDataChangedSinceBuilt(const FAnimNode_KawaiiPhysics& Node)
+	{
+		const TArray<FModifyBoneConstraint>& Built = Node.MergedBoneConstraints;
+		const int32 DataStart = Node.BoneConstraints.Num();
+		const int32 DataEnd = DataStart + Node.BoneConstraintsData.Num();
+		if (Built.Num() < DataEnd || (Built.IsValidIndex(DataEnd) && !Built[DataEnd].bIsDummy))
+		{
+			return true;
+		}
+		for (int32 Index = DataStart; Index < DataEnd; ++Index)
+		{
+			const FModifyBoneConstraint& Old = Built[Index];
+			const FModifyBoneConstraint& New = Node.BoneConstraintsData[Index - DataStart];
+			if (Old.bIsDummy || !(Old.Bone1 == New.Bone1) || !(Old.Bone2 == New.Bone2) ||
+				Old.bOverrideCompliance != New.bOverrideCompliance || Old.ComplianceType != New.ComplianceType ||
+				Old.bExcludeFromSubdivision != New.bExcludeFromSubdivision)
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+#endif
+} // namespace AnimNodeKawaiiPhysicsPrivate
 
 #if ENABLE_ANIM_DEBUG
 TAutoConsoleVariable<bool> CVarAnimNodeKawaiiPhysicsEnable(
@@ -85,12 +120,12 @@ TAutoConsoleVariable<bool> CVarAnimNodeKawaiiPhysicsDebug(
 	TEXT("a.AnimNode.KawaiiPhysics.Debug"), false, TEXT("Turn on visualization debugging for KawaiiPhysics"));
 TAutoConsoleVariable<float> CVarAnimNodeKawaiiPhysicsDebugDrawThickness(
 	TEXT("a.AnimNode.KawaiiPhysics.DebugDrawThickness"), 1.0f,
-	TEXT("Override debug draw thickness used by KawaiiPhysics (<=0 uses per-call thickness)."));
+	TEXT("Debug draw line thickness used by KawaiiPhysics (<=0 draws the thinnest lines)."));
 #endif
 
 TAutoConsoleVariable<bool> CVarAnimNodeKawaiiPhysicsUseBoneContainerRefSkeletonWhenInit(
 	TEXT("a.AnimNode.KawaiiPhysics.UseBoneContainerRefSkeletonWhenInit"), true, TEXT(
-		"flag to revert the behavior of RefSkeleton in InitModifyBones to its previous implementation."));
+		"1 (default) uses the BoneContainer's RefSkeleton in InitModifyBones; 0 uses the Skeleton asset's RefSkeleton (previous implementation)."));
 
 // SharedCollision CVars
 TAutoConsoleVariable<int32> CVarSharedCollisionReadMaxAge(
@@ -122,8 +157,8 @@ TAutoConsoleVariable<float> CVarSimpleWorldCollisionGatherIntervalScale(
 	TEXT("実効収集間隔に乗算するスケール値 / Scale multiplied into the effective gather interval."));
 TAutoConsoleVariable<int32> CVarSimpleWorldCollisionMaxComponents(
 	TEXT("a.AnimNode.KawaiiPhysics.SimpleWorldCollision.MaxComponents"), -1,
-	TEXT("-1でDeveloperSettingsの値を使用。0以上でSkelComp単位の最大収集コンポーネント数を上書き / "
-		"-1 uses the DeveloperSettings value; >=0 overrides the max gathered components per SkelComp."));
+	TEXT("-1でDeveloperSettingsの値を使用。0以上で収集グループ（Entry）単位の最大収集コンポーネント数を上書き / "
+		"-1 uses the DeveloperSettings value; >=0 overrides the max gathered components per gather group (Entry)."));
 TAutoConsoleVariable<int32> CVarSimpleWorldCollisionMaxPhysicsAssetBodies(
 	TEXT("a.AnimNode.KawaiiPhysics.SimpleWorldCollision.MaxPhysicsAssetBodies"), -1,
 	TEXT("-1でDeveloperSettingsの値を使用。0でPhysicsAssetモードのSkeletalMeshを収集しない。1以上でSkelComp単位最大body数を上書き / "
@@ -157,7 +192,7 @@ TAutoConsoleVariable<int32> CVarSimpleWorldCollisionReaderReleaseMaxAge(
 		"Frames a reader keeps a shared entry after its provider stopped updating before releasing it."));
 TAutoConsoleVariable<int32> CVarSimpleWorldCollisionAutoResolveInterval(
 	TEXT("a.AnimNode.KawaiiPhysics.SharedPublisher.AutoResolveInterval"), 30,
-	TEXT("Frames between Auto Simple World Collision checks while running as a local provider."));
+	TEXT("Frames between Shared Publisher checks by Simple World Collision (Auto) and Procedural Wind (Shared / Auto) while no publisher is in use."));
 TAutoConsoleVariable<int32> CVarSimpleWorldCollisionSharedPublisherDebugDraw(
 	TEXT("a.AnimNode.KawaiiPhysics.SharedPublisher.DebugDraw"), 0,
 	TEXT("Draw Shared Publisher Simple World Collision labels from the subsystem tick."));
@@ -283,6 +318,7 @@ void FAnimNode_KawaiiPhysics::Initialize_AnyThread(const FAnimationInitializeCon
 	ApplyPhysicsAsset(RequiredBones);
 	ApplyMirrorLimits(RequiredBones);
 	ApplyBoneConstraintDataAsset(RequiredBones);
+	RecordAppliedLimitAssets();
 
 	ModifyBones.Empty();
 
@@ -302,6 +338,7 @@ void FAnimNode_KawaiiPhysics::Initialize_AnyThread(const FAnimationInitializeCon
 		{
 			auto& Force = ExternalForces[i].GetMutable<FKawaiiPhysics_ExternalForce>();
 			Force.Initialize(Context);
+			Force.MarkRuntimeInitialized();
 		}
 	}
 
@@ -351,10 +388,15 @@ int64 FAnimNode_KawaiiPhysics::RequestTransientExternalForce(FInstancedStruct&& 
 	const int64 HandleId = InHandleId != 0 ? InHandleId : GenerateTransientHandleId();
 
 	FScopeLock Lock(&TransientForceStore.Queue->Mutex);
-	DropOldestPendingTransientForceIfFull(*TransientForceStore.Queue, false);
+	AnimNodeKawaiiPhysicsPrivate::DropOldestPendingTransientForceIfFull(*TransientForceStore.Queue, false);
 
 	FKawaiiPhysicsTransientExternalForce Entry;
 	Entry.Force = MoveTemp(InForce);
+	// 別のノードで使った外力を渡されても、このノードで使う前に初期化し直す
+	if (FKawaiiPhysics_ExternalForce* Force = Entry.Force.GetMutablePtr<FKawaiiPhysics_ExternalForce>())
+	{
+		Force->ResetRuntimeInitialized();
+	}
 	Entry.RemainingLifetime = InLifetimeSeconds;
 	Entry.HandleId = HandleId;
 
@@ -367,6 +409,13 @@ int64 FAnimNode_KawaiiPhysics::RequestTransientGust(const float Strength, const 
                                                     const float HoldTime, const int64 InHandleId,
                                                     const bool bRealTimeEnvelope)
 {
+	// 非有限の突風はキューに積まない（満杯時の最古破棄より前に弾き、正常な要求を押し出さない）
+	if (!FMath::IsFinite(Strength) || !FMath::IsFinite(RiseTime) ||
+		!FMath::IsFinite(HoldTime) || !FMath::IsFinite(DecayTime))
+	{
+		return InHandleId;
+	}
+
 	FKawaiiPhysicsTransientGustRequest Request;
 	Request.Strength = Strength;
 	Request.RiseTime = RiseTime;
@@ -378,7 +427,7 @@ int64 FAnimNode_KawaiiPhysics::RequestTransientGust(const float Strength, const 
 	Request.bRealTimeEnvelope = bRealTimeEnvelope;
 
 	FScopeLock Lock(&TransientForceStore.Queue->Mutex);
-	DropOldestPendingTransientForceIfFull(*TransientForceStore.Queue, true);
+	AnimNodeKawaiiPhysicsPrivate::DropOldestPendingTransientForceIfFull(*TransientForceStore.Queue, true);
 	TransientForceStore.Queue->PendingGusts.Emplace(Request);
 	return InHandleId;
 }
@@ -395,7 +444,9 @@ void FAnimNode_KawaiiPhysics::RequestStopTransientExternalForce(const int64 Hand
 	{
 		if (PendingStop.HandleId == HandleId)
 		{
-			PendingStop.BlendOutTime = BlendOutTime;
+			// 同じハンドルへの再 Stop で期限を延ばさず、非有限は即時停止にする。
+			PendingStop.BlendOutTime = !FMath::IsFinite(BlendOutTime) || !FMath::IsFinite(PendingStop.BlendOutTime)
+				? 0.0f : FMath::Min(PendingStop.BlendOutTime, BlendOutTime);
 			return;
 		}
 	}
@@ -539,15 +590,58 @@ void FAnimNode_KawaiiPhysics::UpdateInternal(const FAnimationUpdateContext& Cont
 {
 	FAnimNode_SkeletalControlBase::UpdateInternal(Context);
 
-	DeltaTime = Context.GetDeltaTime();
+	// 以降の dt 依存処理（サブステップ蓄積・外力・一時外力の寿命・Multiplier）はすべて DeltaTime を参照するため、ここで一度だけ TimeScale を掛ける。
+	// 例外は Shared の ProceduralWind で、風の位相は Publisher と揃えるためワールドのゲーム時刻で進む
+	DeltaTime = Context.GetDeltaTime() * GetEffectiveTimeScale();
 }
 
 void FAnimNode_KawaiiPhysics::GatherDebugData(FNodeDebugData& DebugData)
 {
-#if ENABLE_ANIM_DEBUG
-	// TODO
-#endif
 	Super::GatherDebugData(DebugData);
+}
+
+void FAnimNode_KawaiiPhysics::RecordAppliedLimitAssets()
+{
+	AppliedLimitsDataAsset = LimitsDataAsset;
+	AppliedPhysicsAssetForLimits = PhysicsAssetForLimits;
+	AppliedMirrorDataTableForLimits = MirrorDataTableForLimits;
+	AppliedBoneConstraintsDataAsset = BoneConstraintsDataAsset;
+	bAppliedSkipMirroredBoneWithExistingCollision = bSkipMirroredBoneWithExistingCollision;
+}
+
+bool FAnimNode_KawaiiPhysics::HaveLimitAssetsChangedSinceApplied() const
+{
+	return AppliedLimitsDataAsset.Get() != LimitsDataAsset.Get() ||
+		AppliedPhysicsAssetForLimits.Get() != PhysicsAssetForLimits.Get() ||
+		AppliedMirrorDataTableForLimits.Get() != MirrorDataTableForLimits.Get() ||
+		AppliedBoneConstraintsDataAsset.Get() != BoneConstraintsDataAsset.Get() ||
+		bAppliedSkipMirroredBoneWithExistingCollision != bSkipMirroredBoneWithExistingCollision;
+}
+
+void FAnimNode_KawaiiPhysics::ApplyPendingRuntimeReinit(const FBoneContainer& BoneContainer)
+{
+	// setter からの要求に加えて、ピンなど setter を通らない変更も、最後に適用した値との比較で拾う
+	if (bLimitAssetsNeedReapply || HaveLimitAssetsChangedSinceApplied())
+	{
+		bLimitAssetsNeedReapply = false;
+		// 拘束のマージ結果は ModifyBones の構築時（InitBoneConstraints）に作られるので、拘束のアセットが変わったら作り直す
+		if (AppliedBoneConstraintsDataAsset.Get() != BoneConstraintsDataAsset.Get())
+		{
+			bModifyBonesNeedsReinit = true;
+		}
+		// Initialize_AnyThread と同じ順序（Mirror は先に作ったコリジョンを元に作る）
+		ApplyLimitsDataAsset(BoneContainer);
+		ApplyPhysicsAsset(BoneContainer);
+		ApplyMirrorLimits(BoneContainer);
+		ApplyBoneConstraintDataAsset(BoneContainer);
+		RecordAppliedLimitAssets();
+	}
+
+	if (bBoneReferencesNeedReinit)
+	{
+		bBoneReferencesNeedReinit = false;
+		InitializeBoneReferences(BoneContainer);
+	}
 }
 
 bool FAnimNode_KawaiiPhysics::ShouldReinitModifyBones() const
@@ -585,6 +679,35 @@ void FAnimNode_KawaiiPhysics::EvaluateSkeletalControl_AnyThread(FComponentSpaceP
                                                                 TArray<FBoneTransform>& OutBoneTransforms)
 {
 	SCOPE_CYCLE_COUNTER(STAT_KawaiiPhysics_Eval);
+	KAWAIIPHYSICS_SCOPE_TIMING_WITH_STAT(Eval);
+
+#if KAWAIIPHYSICS_CSV_STATS
+	bCsvCountersActive = GKawaiiPhysicsCsvCapturing.load(std::memory_order_relaxed);
+	CsvNumSimulatedBones = 0;
+	CsvNumForceBones = 0;
+	CsvNumActiveConstraints = 0;
+	CsvNumSubsteps = 0;
+	CsvNumConstraintIterations = 0;
+	CsvNumCollisionShapes = 0;
+	CsvNumWorldCollisionSweeps = 0;
+	CsvNumExternalForces = 0;
+	int32 CsvNumSimpleWorldShapes = 0;
+	ON_SCOPE_EXIT
+	{
+		if (bCsvCountersActive)
+		{
+			KAWAIIPHYSICS_CSV_ACCUMULATE(NumNodes, 1);
+			// サブステップが 0 回のフレーム（固定ステップより高い fps 等）はシミュレーションしていないので 0 を出す
+			KAWAIIPHYSICS_CSV_ACCUMULATE(NumSimulatedBones, CsvNumSubsteps > 0 ? CsvNumSimulatedBones : 0);
+			KAWAIIPHYSICS_CSV_ACCUMULATE(NumSubsteps, CsvNumSubsteps);
+			KAWAIIPHYSICS_CSV_ACCUMULATE(NumConstraintIterations, CsvNumConstraintIterations);
+			KAWAIIPHYSICS_CSV_ACCUMULATE(NumCollisionShapes, CsvNumCollisionShapes);
+			KAWAIIPHYSICS_CSV_ACCUMULATE(NumWorldCollisionSweeps, CsvNumWorldCollisionSweeps);
+			KAWAIIPHYSICS_CSV_ACCUMULATE(NumSimpleWorldShapes, CsvNumSimpleWorldShapes);
+			KAWAIIPHYSICS_CSV_ACCUMULATE(NumExternalForces, CsvNumExternalForces);
+		}
+	};
+#endif
 
 	check(OutBoneTransforms.Num() == 0);
 
@@ -617,14 +740,14 @@ void FAnimNode_KawaiiPhysics::EvaluateSkeletalControl_AnyThread(FComponentSpaceP
 	const FBoneContainer& BoneContainer = Output.Pose.GetPose().GetBoneContainer();
 	FTransform ComponentTransform = Output.AnimInstanceProxy->GetComponentTransform();
 
-	// 前フレームの BaseBoneSpace2ComponentSpace を保存
+	// 実行時の設定変更（ライブラリの setter やプリセット適用）を、SimulationBaseBone や RootBone を使う前に反映する。
+	// エディタでは下の毎フレームの同期で隠れるが、パッケージ版ではここでしか反映されない
+	ApplyPendingRuntimeReinit(BoneContainer);
+
+	// 固定サブステップの未消費分は前回の基準ボーン変換に残す
 	if (SimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace)
 	{
-		if (SimulationBaseBone.IsValidToEvaluate(BoneContainer))
-		{
-			PrevBaseBoneSpace2ComponentSpace = CurrentEvalSimSpaceCache.TargetSpaceToComponent;
-		}
-		else
+		if (!SimulationBaseBone.IsValidToEvaluate(BoneContainer))
 		{
 			PrevBaseBoneSpace2ComponentSpace = FTransform::Identity;
 			KAWAII_LOG_NODE_WARNING_ONCE(bSimBaseBoneInvalidWarned, LogKawaiiPhysics,
@@ -646,6 +769,7 @@ void FAnimNode_KawaiiPhysics::EvaluateSkeletalControl_AnyThread(FComponentSpaceP
 
 	if (TeleportType == ETeleportType::ResetPhysics)
 	{
+		PrevBaseBoneSpace2ComponentSpace = CurrentEvalSimSpaceCache.TargetSpaceToComponent;
 		ModifyBones.Empty(ModifyBones.Num());
 		TeleportType = ETeleportType::None;
 		bInitPhysicsSettings = false;
@@ -655,37 +779,49 @@ void FAnimNode_KawaiiPhysics::EvaluateSkeletalControl_AnyThread(FComponentSpaceP
 	if (SimulationSpace != LastSimulationSpace)
 	{
 		ConvertSimulationSpace(Output, LastSimulationSpace, SimulationSpace);
+		// 変換後のボーン位置は現在の基準ボーン基準なので、旧空間の値のままだとFollow Rotationで全チェーンが跳ねる
+		PrevBaseBoneSpace2ComponentSpace = CurrentEvalSimSpaceCache.TargetSpaceToComponent;
+		// 有効な前フレームのポーズ目標と出力オフセットは新空間へ変換して保持する
 	}
 	LastSimulationSpace = SimulationSpace;
 
 	if (ModifyBones.Num() > 0 && ShouldReinitModifyBones())
 	{
+		PrevBaseBoneSpace2ComponentSpace = CurrentEvalSimSpaceCache.TargetSpaceToComponent;
 		ModifyBones.Empty(ModifyBones.Num());
 		bInitPhysicsSettings = false;
 		bModifyBonesNeedsReinit = false;
 
-		// 再構築で新規ボーンのPrevPoseLocationが0に戻りsubstep補間が原点へ引かれチラつくため、
-		// flagを戻し次フレーム冒頭で現在ポーズから再開させる
-		bSubstepPoseInitialized = false;
-
 		// 再初期化（設定変更）時はノード警告を再通知できるようガードを戻す
 		KAWAII_RESET_NODE_WARNING_ONCE(bSimBaseBoneInvalidWarned);
 		KAWAII_RESET_NODE_WARNING_ONCE(bMirrorSkeletonMissingWarned);
+		KAWAII_RESET_NODE_WARNING_ONCE(bAngleLimitForwardAxisWarned);
 	}
 
 #if WITH_EDITOR
-	// 他のNodeでの編集を同期する
-	ApplyLimitsDataAsset(BoneContainer);
-	ApplyPhysicsAsset(BoneContainer);
-	ApplyMirrorLimits(BoneContainer);
-	ApplyBoneConstraintDataAsset(BoneContainer);
-
-	// ライブ編集用（コンパイル前に同期）
-	if (GUnrealEd && !GUnrealEd->IsPlayingSessionInEditor())
 	{
-		InitializeBoneReferences(BoneContainer);
-	}
+		// エディタ専用の同期。パッケージ版には無いコストなので、負荷計測では別の区間として切り分ける
+		KAWAIIPHYSICS_SCOPE_TIMING(EditorSync);
 
+		// 他のNodeでの編集を同期する
+		ApplyLimitsDataAsset(BoneContainer);
+		ApplyPhysicsAsset(BoneContainer);
+		ApplyMirrorLimits(BoneContainer);
+		ApplyBoneConstraintDataAsset(BoneContainer);
+
+		// ライブ編集用（コンパイル前に同期）
+		if (GUnrealEd && !GUnrealEd->IsPlayingSessionInEditor())
+		{
+			InitializeBoneReferences(BoneContainer);
+
+			// 拘束アセットの中身の編集は、次の評価でボーンを作り直して反映する
+			if (BoneConstraintsDataAsset && ModifyBones.Num() > 0 &&
+				AnimNodeKawaiiPhysicsPrivate::HasBoneConstraintsDataChangedSinceBuilt(*this))
+			{
+				RequestModifyBonesReinit();
+			}
+		}
+	}
 #endif
 
 	if (!RootBone.IsValidToEvaluate(BoneContainer))
@@ -700,11 +836,23 @@ void FAnimNode_KawaiiPhysics::EvaluateSkeletalControl_AnyThread(FComponentSpaceP
 		}
 	}
 
+	// SyncBones だけが変わった場合は、既存の ModifyBones から対象を作り直す（物理状態はリセットしない）
+	if (bSyncBonesNeedReinit && ModifyBones.Num() > 0)
+	{
+		InitSyncBones(Output);
+	}
+	bSyncBonesNeedReinit = false;
+
 	if (ModifyBones.Num() == 0)
 	{
 		InitModifyBones(Output, BoneContainer);
 		InitSyncBones(Output);
 		InitBoneConstraints();
+		// テレポートのフレームと一時停止中（dt=0）は SimulateModifyBones を通らずに出力するため、ここでも判定しておく
+		ResolveSkipSimulateFlags();
+		// 新規ボーンの PrevPoseLocation は 0 なので、substep 補間が原点へ引かれてチラつく。
+		// エディタのノード選択やリセットなど、どの経路で作り直しても現在ポーズから再開させる
+		bSubstepPoseInitialized = false;
 		LastInitializedBoneSubdivisionCount = BoneSubdivisionCount;
 		LastInitializedBoneConstraintSubdivisionCount = BoneConstraintSubdivisionCount;
 		LastInitializedBoneSubdivisionDensifyByRadius = bBoneSubdivisionDensifyByRadius;
@@ -712,8 +860,18 @@ void FAnimNode_KawaiiPhysics::EvaluateSkeletalControl_AnyThread(FComponentSpaceP
 		LastInitializedDummyBoneLength = DummyBoneLength;
 		bModifyBonesNeedsReinit = false;
 		PreSkelCompTransform = ComponentTransform;
+		PrevFrameSkelCompTransform = ComponentTransform;
+		// 作り直したボーンに前フレームは無い。参照ポーズや前回の値を残すとFollow Rotationで全チェーンが跳ねる
+		PrevBaseBoneSpace2ComponentSpace = CurrentEvalSimSpaceCache.TargetSpaceToComponent;
 
 #if !UE_BUILD_SHIPPING
+		if (const int32 ForwardAxisMismatchCount = CountAngleLimitForwardAxisMismatches())
+		{
+			KAWAII_LOG_NODE_WARNING_ONCE(bAngleLimitForwardAxisWarned, LogKawaiiPhysics,
+				TEXT("Per Axis angle limit: BoneForwardAxis is more than 45 degrees off the bone direction on %d bone(s). The limit axes are aligned to the bone direction, so X/Y/Z may not match the parent bone's local axes. Check BoneForwardAxis if every bone is reported."),
+				ForwardAxisMismatchCount);
+		}
+
 		// STAT更新 & パフォーマンス警告
 		SET_DWORD_STAT(STAT_KawaiiPhysics_NumModifyBones, ModifyBones.Num());
 		int32 InterBoneDummyCount = 0;
@@ -760,91 +918,50 @@ void FAnimNode_KawaiiPhysics::EvaluateSkeletalControl_AnyThread(FComponentSpaceP
 	}
 
 	// 倍率は UpdatePhysicsSettingsOfModifyBones より前に取り込み、このフレームの倍率を確定させる
-	const bool bHasActiveSettingsMultiplier = ConsumeAndAdvancePhysicsSettingsMultipliers(DeltaTime);
-
-	// 各パラメータとコリジョンを更新する
-	if (ShouldUpdatePhysicsSettings(bHasActiveSettingsMultiplier))
-	{
-		UpdatePhysicsSettingsOfModifyBones();
-		bPhysicsSettingsMultiplierAppliedLastUpdate = bHasActiveSettingsMultiplier;
-
-#if WITH_EDITORONLY_DATA
-		if (!bEditing)
-#endif
-		{
-			bInitPhysicsSettings = true;
-		}
-	}
+	ApplyPhysicsSettingsUpdateGate();
 
 	// 各コリジョンの更新
-	UpdateSphericalLimits(SphericalLimits, Output, BoneContainer, ComponentTransform);
-	UpdateSphericalLimits(SphericalLimitsData, Output, BoneContainer, ComponentTransform);
-	UpdateCapsuleLimits(CapsuleLimits, Output, BoneContainer, ComponentTransform);
-	UpdateCapsuleLimits(CapsuleLimitsData, Output, BoneContainer, ComponentTransform);
-	UpdateTaperedCapsuleLimits(TaperedCapsuleLimits, Output, BoneContainer, ComponentTransform);
-	UpdateTaperedCapsuleLimits(TaperedCapsuleLimitsData, Output, BoneContainer, ComponentTransform);
-	UpdateBoxLimits(BoxLimits, Output, BoneContainer, ComponentTransform);
-	UpdateBoxLimits(BoxLimitsData, Output, BoneContainer, ComponentTransform);
-	UpdatePlanarLimits(PlanarLimits, Output, BoneContainer, ComponentTransform);
-	UpdatePlanarLimits(PlanarLimitsData, Output, BoneContainer, ComponentTransform);
+	{
+		KAWAIIPHYSICS_SCOPE_TIMING(UpdateLimits);
+		UpdateSphericalLimits(SphericalLimits, Output, BoneContainer, ComponentTransform);
+		UpdateSphericalLimits(SphericalLimitsData, Output, BoneContainer, ComponentTransform);
+		UpdateCapsuleLimits(CapsuleLimits, Output, BoneContainer, ComponentTransform);
+		UpdateCapsuleLimits(CapsuleLimitsData, Output, BoneContainer, ComponentTransform);
+		UpdateTaperedCapsuleLimits(TaperedCapsuleLimits, Output, BoneContainer, ComponentTransform);
+		UpdateTaperedCapsuleLimits(TaperedCapsuleLimitsData, Output, BoneContainer, ComponentTransform);
+		UpdateBoxLimits(BoxLimits, Output, BoneContainer, ComponentTransform);
+		UpdateBoxLimits(BoxLimitsData, Output, BoneContainer, ComponentTransform);
+		UpdatePlanarLimits(PlanarLimits, Output, BoneContainer, ComponentTransform);
+		UpdatePlanarLimits(PlanarLimitsData, Output, BoneContainer, ComponentTransform);
+	}
 
 	// 共有コリジョンの初期化と更新（有効時のみ）。reinit処理は関数冒頭で実行済み。
 	// subsystemはロックでスレッドセーフ化済みのためWorker(AnyThread)で実行でき、PreUpdate(GameThread)を介さない。
 	// これによりランタイム有効化(BP setter)も全ビルド構成で正しく動作する。
-	if ((bSharedCollisionSource || bUseSharedCollision) && SharedCollisionGroupTag.IsValid())
 	{
-		UpdateSharedCollisionRegistration();
-
-		// Target: 全Sourceのコリジョンをマージして取得
-		if (bUseSharedCollision && !bSharedCollisionSource && CachedSharedCollisionEntry.IsValid())
+		KAWAIIPHYSICS_SCOPE_TIMING(SharedCollision);
+		if ((bSharedCollisionSource || bUseSharedCollision) && SharedCollisionGroupTag.IsValid())
 		{
-			UpdateSharedCollisionLimits(Output);
+			UpdateSharedCollisionRegistration();
+
+			// Target: 全Sourceのコリジョンをマージして取得。Entryが無い間も呼び、破棄されたEntryの古い形状を配列に残さない
+			if (bUseSharedCollision && !bSharedCollisionSource)
+			{
+				UpdateSharedCollisionLimits(Output);
+			}
 		}
 	}
 
 	// シンプルワールドコリジョン（Subsystemが収集したレベル上のsimple collisionをWorkerから読むだけ）
 	// CVarで全体無効化されている間はUpdateを行わず、else側でSimpleWorldXxxLimitsをResetして適用もスキップする
-	if (bUseSimpleWorldCollision && CVarSimpleWorldCollisionEnable.GetValueOnAnyThread())
+	PrepareSimpleWorldCollision(Output);
+#if KAWAIIPHYSICS_CSV_STATS
+	if (bCsvCountersActive)
 	{
-		// provider不在のreaderはEntryの作成→解放を毎評価繰り返すため、再試行だけUpdate側と同じスロットルに通す。
-		// 初回（RetryCount == 0）とRequestSimpleWorldCollisionReinit直後は従来どおり即時に初期化する。
-		const bool bShouldInitializeSimpleWorldCollision =
-			!bSimpleWorldCollisionInitialized
-			&& (!bSimpleWorldReaderMode
-				|| SimpleWorldReaderRetryCount == 0
-				|| ShouldRetrySimpleWorldReaderInitialize());
-		if (bShouldInitializeSimpleWorldCollision)
-		{
-			InitializeSimpleWorldCollision();
-		}
-		if (CachedSimpleWorldEntry.IsValid() || bSimpleWorldReaderMode)
-		{
-			// ここで初期化を試みた評価かを伝え、Update側のreader再試行と二重にInitializeしない
-			UpdateSimpleWorldCollisionLimits(Output, bShouldInitializeSimpleWorldCollision);
-			if (TeleportType == ETeleportType::TeleportPhysics && CachedSimpleWorldEntry.IsValid())
-			{
-				CachedSimpleWorldEntry->RequestRegather();
-			}
-		}
+		CsvNumSimpleWorldShapes = bUseSimpleWorldCollision && CVarSimpleWorldCollisionEnable.GetValueOnAnyThread()
+			? GetNumSimpleWorldColliders() : 0;
 	}
-	else if (bSimpleWorldCollisionInitialized || CachedSimpleWorldEntry.IsValid())
-	{
-		// ランタイム無効化時は自Descを即時解除し、古い押し出しを残さない
-		ReleaseSimpleWorldCollision();
-		SimpleWorldMergedScratch.Reset();
-		SimpleWorldGroundScratch.Reset();
-		SimpleWorldSphericalLimits.Reset();
-		SimpleWorldCapsuleLimits.Reset();
-		SimpleWorldTaperedCapsuleLimits.Reset();
-		SimpleWorldBoxLimits.Reset();
-		SimpleWorldGroundBoxLimits.Reset();
-		SimpleWorldConvexLimits.Reset();
-		LastReadSimpleWorldShapeSerial = 0;
-		LastReadSimpleWorldGroundSerial = 0;
-		LastReadSimpleWorldMemberSerialSum = 0;
-		SimpleWorldReaderRetryCount = 0;
-		bSimpleWorldReaderWarningLogged = false;
-	}
+#endif
 
 	// 入力規模カウンタ & メモリの更新（毎フレーム。負荷=N×L等の相関とダミー膨張の可視化用）
 	SET_DWORD_STAT(STAT_KawaiiPhysics_NumSphereColliders, SphericalLimits.Num() + SphericalLimitsData.Num());
@@ -864,11 +981,19 @@ void FAnimNode_KawaiiPhysics::EvaluateSkeletalControl_AnyThread(FComponentSpaceP
 	SET_MEMORY_STAT(STAT_KawaiiPhysics_ModifyBonesMemory,
 	                ModifyBones.GetAllocatedSize() + MergedBoneConstraints.GetAllocatedSize());
 
-	UpdateModifyBonesPoseTransform(Output, BoneContainer);
-	ApplySyncBones(Output, BoneContainer);
+	{
+		KAWAIIPHYSICS_SCOPE_TIMING(PoseUpdate);
+		UpdateModifyBonesPoseTransform(Output, BoneContainer);
+		ApplySyncBones(Output, BoneContainer);
+	}
 
 	// World SpaceでのSkeletalMeshComponentの移動を更新する
 	UpdateSkelCompMove(Output, ComponentTransform);
+	if (SimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace &&
+		TeleportType == ETeleportType::TeleportPhysics)
+	{
+		PrevBaseBoneSpace2ComponentSpace = CurrentEvalSimSpaceCache.TargetSpaceToComponent;
+	}
 
 	// 一時外力は評価ごとに1回だけ取り込み、WarmUpの反復やTeleport時のSimulateスキップに左右されないようにする
 	ConsumeAndRemoveExpiredTransientExternalForces(DeltaTime);
@@ -884,48 +1009,41 @@ void FAnimNode_KawaiiPhysics::EvaluateSkeletalControl_AnyThread(FComponentSpaceP
 	if (SimulationSpace == EKawaiiPhysicsSimulationSpace::WorldSpace &&
 		TeleportType == ETeleportType::TeleportPhysics)
 	{
-		for (FKawaiiPhysicsModifyBone& Bone : ModifyBones)
-		{
-			FVector PrevLocationCS = PreSkelCompTransform.InverseTransformPosition(Bone.PrevLocation);
-			Bone.Location = ConvertSimulationSpaceLocation(Output, EKawaiiPhysicsSimulationSpace::ComponentSpace,
-			                                               SimulationSpace, PrevLocationCS);
-			Bone.PrevLocation = Bone.Location;
-		}
-
-		// テレポート時はサブステップの未消費時間を破棄し、ポーズ補間を次フレームで再初期化
-		SubstepAccumulator = 0.0f;
-		bSubstepPoseInitialized = false;
-		PreSkelCompTransformConsumeFraction = 1.0f;
+		ApplyWorldSpaceTeleport(ComponentTransform);
 	}
 	else
 	{
 		SimulateModifyBones(Output, ComponentTransform);
 	}
 
+	const bool bRecoveredFromNonFinite = RecoverFromNonFiniteState();
+
+	// 次の PreUpdate（GameThread）で風を問い合わせる位置を保存する
+	StoreWindSamplePositions(Output);
+
 	// 計算済みコリジョンをSubsystemに書き込み
-	if (bSharedCollisionSource && SharedCollisionGroupTag.IsValid() && CachedSourceSlot.IsValid())
 	{
-		WriteSharedCollisionToSubsystem(Output, ComponentTransform);
+		KAWAIIPHYSICS_SCOPE_TIMING(SharedCollision);
+		if (bSharedCollisionSource && SharedCollisionGroupTag.IsValid() && CachedSourceSlot.IsValid())
+		{
+			WriteSharedCollisionToSubsystem(Output, ComponentTransform);
+		}
 	}
 
-	ApplySimulateResult(Output, BoneContainer, OutBoneTransforms);
+	// 復帰したフレームは入力ポーズをそのまま通す（Component の変換が壊れていても NaN を出力しない）
+	if (!bRecoveredFromNonFinite)
+	{
+		KAWAIIPHYSICS_SCOPE_TIMING_WITH_STAT(ApplySimulateResult);
+		ApplySimulateResult(Output, BoneContainer, OutBoneTransforms);
+	}
 
+	const bool bTeleportedThisFrame = (TeleportType == ETeleportType::TeleportPhysics);
 	TeleportType = ETeleportType::None;
-	// サブステップで未消費の実時間がある場合、PreSkelCompTransform を消費割合だけ前進させ、
-	// 未適用のComponent移動を次にステップが走るフレームへ繰り越す（NumSteps==0 では割合0で据え置き）。
-	const float PreSkelCompConsumeFrac = FMath::Clamp(PreSkelCompTransformConsumeFraction, 0.0f, 1.0f);
-	if (PreSkelCompConsumeFrac >= 1.0f - KINDA_SMALL_NUMBER)
+	AdvancePreSkelCompTransform(ComponentTransform, bTeleportedThisFrame);
+	if (SimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace)
 	{
-		PreSkelCompTransform = ComponentTransform;
-	}
-	else
-	{
-		PreSkelCompTransform.SetLocation(
-			FMath::Lerp(PreSkelCompTransform.GetLocation(), ComponentTransform.GetLocation(), PreSkelCompConsumeFrac));
-		PreSkelCompTransform.SetRotation(
-			FQuat::Slerp(PreSkelCompTransform.GetRotation(), ComponentTransform.GetRotation(), PreSkelCompConsumeFrac).GetNormalized());
-		PreSkelCompTransform.SetScale3D(
-			FMath::Lerp(PreSkelCompTransform.GetScale3D(), ComponentTransform.GetScale3D(), PreSkelCompConsumeFrac));
+		AdvanceBaseBoneConsumedTransform(CurrentEvalSimSpaceCache.TargetSpaceToComponent,
+			PreSkelCompTransformConsumeFraction, bTeleportedThisFrame || !bUseFixedSubsteppingCached);
 	}
 
 #if ENABLE_ANIM_DEBUG
@@ -983,6 +1101,21 @@ void FAnimNode_KawaiiPhysics::PreUpdate(const UAnimInstance* InAnimInstance)
 	CachedSharedCollisionSubsystem = World ? World->GetSubsystem<UKawaiiPhysicsSharedCollisionSubsystem>() : nullptr;
 	CachedSimpleWorldCollisionSkelComp = SkelComp;
 	CachedSharedCollisionOwnerActor = SkelComp ? SkelComp->GetOwner() : nullptr;
+
+	// Scene の風源はゲームスレッドでしか安全に読めないので、ここで問い合わせて評価に渡す
+	SampleWindOnGameThread(World, SkelComp);
+	CacheWorldGravityOnGameThread(World);
+}
+
+void FAnimNode_KawaiiPhysics::CacheWorldGravityOnGameThread(const UWorld* World)
+{
+	CachedWorldGravityZ = World ? World->GetGravityZ() : UPhysicsSettings::Get()->DefaultGravityZ;
+	bHasCachedWorldGravityZ = true;
+}
+
+float FAnimNode_KawaiiPhysics::GetWorldGravityZ() const
+{
+	return bHasCachedWorldGravityZ ? CachedWorldGravityZ : UPhysicsSettings::Get()->DefaultGravityZ;
 }
 
 void FAnimNode_KawaiiPhysics::OnInitializeAnimInstance(const FAnimInstanceProxy* InProxy, const UAnimInstance* InAnimInstance)
@@ -1049,6 +1182,77 @@ const FVector& FAnimNode_KawaiiPhysics::GetSkelCompMoveVector() const
 const FQuat& FAnimNode_KawaiiPhysics::GetSkelCompMoveRotation() const
 {
 	return this->SkelCompMoveRotation;
+}
+
+bool FAnimNode_KawaiiPhysics::ApplyPhysicsSettingsUpdateGate()
+{
+	const bool bHasActiveSettingsMultiplier = ConsumeAndAdvancePhysicsSettingsMultipliers(DeltaTime);
+
+	// 各パラメータとコリジョンを更新する
+	if (ShouldUpdatePhysicsSettings(bHasActiveSettingsMultiplier))
+	{
+		KAWAIIPHYSICS_SCOPE_TIMING(UpdatePhysicsSettings);
+		UpdatePhysicsSettingsOfModifyBones();
+		bPhysicsSettingsRefreshRequested = false;
+		bPhysicsSettingsMultiplierAppliedLastUpdate = bHasActiveSettingsMultiplier;
+
+#if WITH_EDITORONLY_DATA
+		if (!bEditing)
+#endif
+		{
+			bInitPhysicsSettings = true;
+		}
+		return true;
+	}
+	return false;
+}
+
+void FAnimNode_KawaiiPhysics::PrepareSimpleWorldCollision(FComponentSpacePoseContext& Output)
+{
+	{
+		KAWAIIPHYSICS_SCOPE_TIMING(SimpleWorldCollision);
+		if (bUseSimpleWorldCollision && CVarSimpleWorldCollisionEnable.GetValueOnAnyThread())
+		{
+			// provider不在のreaderはEntryの作成→解放を毎評価繰り返すため、再試行だけUpdate側と同じスロットルに通す。
+			// 初回（RetryCount == 0）とRequestSimpleWorldCollisionReinit直後は従来どおり即時に初期化する。
+			const bool bShouldInitializeSimpleWorldCollision =
+				!bSimpleWorldCollisionInitialized
+				&& (!bSimpleWorldReaderMode
+					|| SimpleWorldReaderRetryCount == 0
+					|| ShouldRetrySimpleWorldReaderInitialize());
+			if (bShouldInitializeSimpleWorldCollision)
+			{
+				InitializeSimpleWorldCollision();
+			}
+			if (CachedSimpleWorldEntry.IsValid() || bSimpleWorldReaderMode)
+			{
+				// ここで初期化を試みた評価かを伝え、Update側のreader再試行と二重にInitializeしない
+				UpdateSimpleWorldCollisionLimits(Output, bShouldInitializeSimpleWorldCollision);
+				if (TeleportType == ETeleportType::TeleportPhysics && CachedSimpleWorldEntry.IsValid())
+				{
+					CachedSimpleWorldEntry->RequestRegather();
+				}
+			}
+		}
+		else if (bSimpleWorldCollisionInitialized || CachedSimpleWorldEntry.IsValid())
+		{
+			// ランタイム無効化時は自Descを即時解除し、古い押し出しを残さない
+			ReleaseSimpleWorldCollision();
+			SimpleWorldMergedScratch.Reset();
+			SimpleWorldGroundScratch.Reset();
+			SimpleWorldSphericalLimits.Reset();
+			SimpleWorldCapsuleLimits.Reset();
+			SimpleWorldTaperedCapsuleLimits.Reset();
+			SimpleWorldBoxLimits.Reset();
+			SimpleWorldGroundBoxLimits.Reset();
+			SimpleWorldConvexLimits.Reset();
+			LastReadSimpleWorldShapeSerial = 0;
+			LastReadSimpleWorldGroundSerial = 0;
+			LastReadSimpleWorldMemberSerialSum = 0;
+			SimpleWorldReaderRetryCount = 0;
+			bSimpleWorldReaderWarningLogged = false;
+		}
+	}
 }
 
 float FAnimNode_KawaiiPhysics::GetDeltaTimeOld() const

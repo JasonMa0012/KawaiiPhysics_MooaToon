@@ -8,6 +8,7 @@
 #include "KawaiiPhysicsEdStyle.h"
 #include "KawaiiPhysicsEditorTabFactories.h"
 #include "KawaiiPhysicsEditMode.h"
+#include "KawaiiPhysicsPerAxisLimitAngleCustomization.h"
 #include "KawaiiPhysicsPresetDataAssetDetails.h"
 #include "ISequencerModule.h"
 #include "Misc/App.h"
@@ -25,7 +26,7 @@
 
 #define LOCTEXT_NAMESPACE "FKawaiiPhysicsModuleEd"
 
-namespace
+namespace KawaiiPhysicsEdPrivate
 {
 	FSimpleMulticastDelegate& GetKawaiiPhysicsPostEngineInitDelegate()
 	{
@@ -35,7 +36,7 @@ namespace
 		return FCoreDelegates::GetOnPostEngineInit();
 #endif
 	}
-}
+} // namespace KawaiiPhysicsEdPrivate
 
 void FKawaiiPhysicsEdModule::StartupModule()
 {
@@ -48,6 +49,9 @@ void FKawaiiPhysicsEdModule::StartupModule()
 	PropertyEditorModule.RegisterCustomClassLayout(
 		"KawaiiPhysicsPresetDataAsset",
 		FOnGetDetailCustomizationInstance::CreateStatic(&FKawaiiPhysicsPresetDataAssetDetails::MakeInstance));
+	PropertyEditorModule.RegisterCustomPropertyTypeLayout(
+		"KawaiiPhysicsPerAxisLimitAngle",
+		FOnGetPropertyTypeCustomizationInstance::CreateStatic(&FKawaiiPhysicsPerAxisLimitAngleCustomization::MakeInstance));
 	PropertyEditorModule.NotifyCustomizationModuleChanged();
 
 	if (GIsEditor && !IsRunningCommandlet())
@@ -62,7 +66,7 @@ void FKawaiiPhysicsEdModule::StartupModule()
 		}
 		else
 		{
-			PostEngineInitHandle = GetKawaiiPhysicsPostEngineInitDelegate().AddRaw(
+			PostEngineInitHandle = KawaiiPhysicsEdPrivate::GetKawaiiPhysicsPostEngineInitDelegate().AddRaw(
 				this,
 				&FKawaiiPhysicsEdModule::RegisterTabSpawners);
 		}
@@ -78,7 +82,7 @@ void FKawaiiPhysicsEdModule::ShutdownModule()
 
 	if (PostEngineInitHandle.IsValid())
 	{
-		GetKawaiiPhysicsPostEngineInitDelegate().Remove(PostEngineInitHandle);
+		KawaiiPhysicsEdPrivate::GetKawaiiPhysicsPostEngineInitDelegate().Remove(PostEngineInitHandle);
 		PostEngineInitHandle.Reset();
 	}
 
@@ -109,6 +113,7 @@ void FKawaiiPhysicsEdModule::ShutdownModule()
 		"PropertyEditor"))
 	{
 		PropertyEditorModule->UnregisterCustomClassLayout("KawaiiPhysicsPresetDataAsset");
+		PropertyEditorModule->UnregisterCustomPropertyTypeLayout("KawaiiPhysicsPerAxisLimitAngle");
 		PropertyEditorModule->NotifyCustomizationModuleChanged();
 	}
 

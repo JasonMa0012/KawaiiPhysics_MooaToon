@@ -11,7 +11,7 @@
 /**
  * Enum representing the type of collision limit in KawaiiPhysics.
  */
-UENUM()
+UENUM(BlueprintType)
 enum class ECollisionLimitType : uint8
 {
 	None,
@@ -26,7 +26,7 @@ enum class ECollisionLimitType : uint8
 /**
  * Enum representing the source type of the collision limit in KawaiiPhysics.
  */
-UENUM()
+UENUM(BlueprintType)
 enum class ECollisionSourceType : uint8
 {
 	/** Use the value set in the AnimNode */
@@ -39,6 +39,8 @@ enum class ECollisionSourceType : uint8
 	Mirror,
 	/** シンプルワールドコリジョンから生成 / Generated from simple world collision */
 	SimpleWorld,
+	/** 共有コリジョン（Shared Publisher）から読み込み / Read from shared collision (Shared Publisher) */
+	Shared,
 };
 
 /**
@@ -218,7 +220,10 @@ struct FTaperedCapsuleLimit : public FCollisionLimitBase
 	UPROPERTY(EditAnywhere, Category = "Tapered Capsule Limit", meta = (ClampMin = "0", Units = "cm"))
 	float Radius1 = 5.0f;
 
-	/** カプセルの長さ / Length of the capsule */
+	/**
+	 * 端球中心間の長さ。Length <= |Radius0 - Radius1| の場合は大きい端球として扱う。
+	 * Distance between endpoint sphere centers. If Length <= |Radius0 - Radius1|, the larger endpoint sphere is used.
+	 */
 	UPROPERTY(EditAnywhere, Category = "Tapered Capsule Limit", meta = (ClampMin = "0", Units = "cm"))
 	float Length = 10.0f;
 
@@ -232,11 +237,51 @@ struct FTaperedCapsuleLimit : public FCollisionLimitBase
 	void UpdateRuntimeCache()
 	{
 		const FVector AxisZ = Rotation.GetAxisZ();
-		CachedStartPoint = Location + AxisZ * Length * 0.5f;
-		CachedEndPoint = Location - AxisZ * Length * 0.5f;
+		// Start = +Z 端（Radius0）、End = -Z 端（Radius1）。衝突判定の LERP は T=0 で Radius0 になる
+		const float HalfLength = GetEffectiveLength() * 0.5f;
+		CachedStartPoint = Location + AxisZ * HalfLength;
+		CachedEndPoint = Location - AxisZ * HalfLength;
 		CachedSegment = CachedEndPoint - CachedStartPoint;
 		CachedSegmentSizeSq = CachedSegment.SizeSquared();
 		CachedFallbackPushDir = Rotation.GetAxisX();
+	}
+
+	float GetClampedRadius0() const
+	{
+		return FMath::Max(Radius0, 0.0f);
+	}
+
+	float GetClampedRadius1() const
+	{
+		return FMath::Max(Radius1, 0.0f);
+	}
+
+	float GetEffectiveLength() const
+	{
+		return FMath::Max(Length, 0.0f);
+	}
+
+	/**
+	 * Length <= |Radius0 - Radius1| では小さい端球が大きい端球に包含され、2 球の凸包は大きい端球そのものになる。
+	 * 衝突・Edit Mode・Debug 描画はすべて切り詰めた寸法で判定し、この球へ縮退させる。
+	 * When Length <= |Radius0 - Radius1|, the smaller endpoint sphere lies inside the larger one, so their hull is just the larger sphere.
+	 * Collision, Edit Mode and debug drawing use clamped dimensions and all collapse to this sphere.
+	 */
+	bool UsesSphereFallback() const
+	{
+		return GetEffectiveLength() <= FMath::Abs(GetClampedRadius0() - GetClampedRadius1()) + KINDA_SMALL_NUMBER;
+	}
+
+	float GetFallbackSphereRadius() const
+	{
+		return FMath::Max(GetClampedRadius0(), GetClampedRadius1());
+	}
+
+	FVector GetFallbackSphereCenter() const
+	{
+		const float HalfLength = GetEffectiveLength() * 0.5f;
+		const float Direction = GetClampedRadius0() >= GetClampedRadius1() ? 1.0f : -1.0f;
+		return Location + Rotation.GetAxisZ() * HalfLength * Direction;
 	}
 
 	/** Assignment operator */
@@ -269,8 +314,14 @@ struct FBoxLimit : public FCollisionLimitBase
 	}
 
 	/** ボックスの各軸方向のサイズ（半分の大きさ） / The extent of the box defining the box limit */
-	UPROPERTY(EditAnywhere, Category = "Box Limit")
+	UPROPERTY(EditAnywhere, Category = "Box Limit", meta = (ClampMin = "0"))
 	FVector Extent = FVector(5.0f, 5.0f, 5.0f);
+
+	FVector GetClampedExtent() const
+	{
+		return FVector(FMath::Max(Extent.X, FVector::FReal(0)), FMath::Max(Extent.Y, FVector::FReal(0)),
+		               FMath::Max(Extent.Z, FVector::FReal(0)));
+	}
 
 	// 実行時キャッシュ（毎ステップ再計算、シリアライズ対象外） / Runtime cache (recomputed every step, not serialized)
 	FTransform CachedBoxTransform = FTransform::Identity;
@@ -280,7 +331,8 @@ struct FBoxLimit : public FCollisionLimitBase
 	void UpdateRuntimeCache()
 	{
 		CachedBoxTransform = FTransform(Rotation, Location);
-		CachedLocalBox = FBox(-Extent, Extent);
+		const FVector ClampedExtent = GetClampedExtent();
+		CachedLocalBox = FBox(-ClampedExtent, ClampedExtent);
 	}
 
 	/** Assignment operator */
@@ -316,6 +368,9 @@ struct FPlanarLimit : public FCollisionLimitBase
 
 	// 実行時キャッシュ（毎ステップ再計算、シリアライズ対象外） / Runtime cache (recomputed every step, not serialized)
 	FVector CachedNormal = FVector::ZeroVector;
+	// 前回の物理ステップで使った平面 / Plane used by the previous physics step
+	FPlane PreviousStepPlane = FPlane(0, 0, 0, 0);
+	bool bHasPreviousStepPlane = false;
 
 	void UpdateRuntimeCache()
 	{

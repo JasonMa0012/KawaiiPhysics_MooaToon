@@ -7,9 +7,11 @@
 #include "DetailCategoryBuilder.h"
 #include "DetailLayoutBuilder.h"
 #include "DetailWidgetRow.h"
+#include "EdGraph/EdGraph.h"
 #include "Framework/Application/SlateApplication.h"
 #include "Framework/Notifications/NotificationManager.h"
 #include "KawaiiPhysics.h"
+#include "KawaiiPhysicsEditorCategoryNames.h"
 #include "KawaiiPhysicsEditorLibrary.h"
 #include "KawaiiPhysicsPresetDataAsset.h"
 #include "Misc/App.h"
@@ -23,7 +25,7 @@
 
 #define LOCTEXT_NAMESPACE "KawaiiPhysicsPresetDataAssetDetails"
 
-namespace
+namespace KawaiiPhysicsPresetDataAssetDetailsPrivate
 {
 	void ShowPresetDetailsNotification(const FText& NotificationText,
 	                                   const SNotificationItem::ECompletionState CompletionState)
@@ -195,7 +197,7 @@ namespace
 		WindowArgs.PresetPath = FSoftObjectPath(Preset);
 		SKawaiiPhysicsNodeAuditWindow::OpenWindow(MoveTemp(WindowArgs));
 	}
-}
+} // namespace KawaiiPhysicsPresetDataAssetDetailsPrivate
 
 TSharedRef<IDetailCustomization> FKawaiiPhysicsPresetDataAssetDetails::MakeInstance()
 {
@@ -207,6 +209,17 @@ void FKawaiiPhysicsPresetDataAssetDetails::CustomizeDetails(IDetailLayoutBuilder
 	DetailBuilder.HideCategory(TEXT("Links"));
 	DetailBuilder.HideCategory(TEXT("Alpha"));
 	DetailBuilder.HideCategory(TEXT("Performance"));
+
+	// 実行時に切り替える値（TimeScale など）はプリセットにコピーも適用もされないため、編集できる項目として出さない
+	for (TFieldIterator<FProperty> It(FAnimNode_KawaiiPhysics::StaticStruct()); It; ++It)
+	{
+		if (UKawaiiPhysicsPresetDataAsset::ClassifyNodeProperty(**It) == EKawaiiPhysicsPresetPropertyClass::RuntimeOnly)
+		{
+			const FName PropertyPath(*FString::Printf(TEXT("%s.%s"),
+				GET_MEMBER_NAME_STRING_CHECKED(UKawaiiPhysicsPresetDataAsset, Node), *It->GetName()));
+			DetailBuilder.HideProperty(DetailBuilder.GetProperty(PropertyPath, UKawaiiPhysicsPresetDataAsset::StaticClass()));
+		}
+	}
 
 	// カテゴリの作成順が表示順になるため、DescriptionをDetails上部（Targetより前）に移動する。
 	DetailBuilder.EditCategory(TEXT("Description"));
@@ -237,7 +250,7 @@ void FKawaiiPhysicsPresetDataAssetDetails::CustomizeDetails(IDetailLayoutBuilder
 			.VAlign(VAlign_Center)
 			.OnClicked_Lambda([WeakPreset]()
 			{
-				FindTargetNodes(WeakPreset.Get());
+				KawaiiPhysicsPresetDataAssetDetailsPrivate::FindTargetNodes(WeakPreset.Get());
 				return FReply::Handled();
 			})
 			.ToolTipText(LOCTEXT("FindTargetNodesToolTip", "TargetTags に一致する KawaiiPhysics ノードをプロジェクト内の全 AnimBlueprint から検索し、結果をタブで一覧表示します（詳細は Output Log にも出力） / Searches all AnimBlueprints in the project for KawaiiPhysics nodes matching TargetTags and lists the results in a tab (details are also logged to the Output Log)."))
@@ -255,7 +268,7 @@ void FKawaiiPhysicsPresetDataAssetDetails::CustomizeDetails(IDetailLayoutBuilder
 			.VAlign(VAlign_Center)
 			.OnClicked_Lambda([WeakPreset]()
 			{
-				ApplyToProjectDryRun(WeakPreset.Get());
+				KawaiiPhysicsPresetDataAssetDetailsPrivate::ApplyToProjectDryRun(WeakPreset.Get());
 				return FReply::Handled();
 			})
 			.Content()
@@ -266,6 +279,36 @@ void FKawaiiPhysicsPresetDataAssetDetails::CustomizeDetails(IDetailLayoutBuilder
 			]
 		]
 	];
+
+	// 「A > B」は独立したカテゴリなので、縦に長くならないよう初期状態では閉じておく
+	for (const KawaiiPhysicsEditorCategoryNames::FCategoryFilterGroup& Group :
+	     KawaiiPhysicsEditorCategoryNames::GetFilterGroups())
+	{
+		for (const FName& CategoryName : Group.CategoryNames)
+		{
+			if (CategoryName.ToString().Contains(TEXT(" > ")))
+			{
+				DetailBuilder.EditCategory(CategoryName).InitiallyCollapsed(true);
+			}
+		}
+	}
+
+	// ノード由来のカテゴリを、プリセット固有のカテゴリの後ろへ AnimGraph ノードと同じ順で並べる
+	DetailBuilder.SortCategories([](const TMap<FName, IDetailCategoryBuilder*>& Categories)
+	{
+		int32 Order = 0;
+		for (const TPair<FName, IDetailCategoryBuilder*>& Pair : Categories)
+		{
+			Order = FMath::Max(Order, Pair.Value->GetSortOrder());
+		}
+		for (const FName& CategoryName : KawaiiPhysicsEditorCategoryNames::GetCategorySortOrderNames())
+		{
+			if (IDetailCategoryBuilder* const* Builder = Categories.Find(CategoryName))
+			{
+				(*Builder)->SetSortOrder(++Order);
+			}
+		}
+	});
 }
 
 #undef LOCTEXT_NAMESPACE

@@ -30,17 +30,17 @@ struct KAWAIIPHYSICS_API FKawaiiPhysics_ExternalForce_Gravity : public FKawaiiPh
 	FRuntimeFloatCurve ForceRateByBoneLengthRate;
 
 	/**
-	* Character側で設定されたCustomGravityDirectionを使用するフラグ(UE5.4以降)
-	* Flag to use CustomGravityDirection set on the Character side (UE5.4 and later)
+	* Character側で設定されたCustomGravityDirectionを使用するフラグ(UE5.3以降)。OverrideがONならOverrideを優先する。
+	* Flag to use CustomGravityDirection set on the Character side (UE5.3 and later). Override takes priority when enabled.
 	*/
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Kawaii Physics|ExternalForce")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Kawaii Physics|ExternalForce", meta=(EditCondition="!bUseOverrideGravityDirection"))
 	bool bUseCharacterGravityDirection = false;
 
 	/**
-	* Character側で設定されたGravityScaleを使用するフラグ
-	* Flag to use GravityScale set on the Character side
+	* Characterの重力加速度（ワールドの重力 × GravityScale）を力の大きさに使うフラグ。Characterが無ければワールドの重力で代用する。
+	* Flag to use the Character's gravity acceleration (world gravity × GravityScale) as the force magnitude. Uses world gravity when no Character exists.
 	*/
-	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Kawaii Physics|ExternalForce")
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category="Kawaii Physics|ExternalForce", meta=(DisplayName="Use Character Gravity"))
 	bool bUseCharacterGravityScale = false;
 
 	/**
@@ -64,8 +64,19 @@ struct KAWAIIPHYSICS_API FKawaiiPhysics_ExternalForce_Gravity : public FKawaiiPh
 	bool bUseOverrideGravityDirection = false;
 
 private:
-	UPROPERTY()
-	TObjectPtr<ACharacter> OwnerCharacter;
+	FVector ForceInComponentSpace = FVector::ZeroVector;
+	FVector ForceInSimSpaceAtPreApply = FVector::ZeroVector;
+	// 現在の評価で組み込みの PreApply を通ったキャッシュだけを使う。0 は未準備。
+	uint32 ForcePreApplySerial = 0;
+
+	/**
+	 * Initialize で取得し直す実行時の参照。保存しない（Transient）。一時外力の保存領域は GC の追跡対象外なので、
+	 * 強参照ではなく弱参照で持つ
+	 * Runtime reference re-acquired in Initialize; not saved (Transient). The transient force store is not tracked
+	 * by GC, so this is a weak reference instead of a strong one
+	 */
+	UPROPERTY(Transient)
+	TWeakObjectPtr<ACharacter> OwnerCharacter;
 
 protected:
 	virtual void Initialize(const FAnimationInitializeContext& Context) override;

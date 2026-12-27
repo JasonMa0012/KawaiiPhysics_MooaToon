@@ -15,9 +15,24 @@
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(AnimNode_KawaiiPhysicsSharedPublisher)
 
-namespace
+namespace AnimNodeKawaiiPhysicsSharedPublisherPrivate
 {
-	bool AreSimpleWorldSettingsEqual(
+	// 共有風の時計を進める。増分や結果が非有限なら、その分は進めない（消費側へ NaN の時刻を配らない）
+	static void AdvanceSharedWindClock(FKawaiiProceduralWindRuntimeState& State, const float DeltaTime,
+	                                   const float TimeScale)
+	{
+		const float Increment = DeltaTime * TimeScale;
+		if (FMath::IsFinite(Increment) && FMath::IsFinite(State.Time + Increment))
+		{
+			State.Time += Increment;
+		}
+		if (FMath::IsFinite(State.UnscaledTime + DeltaTime))
+		{
+			State.UnscaledTime += DeltaTime;
+		}
+	}
+
+	static bool AreSimpleWorldSettingsEqual(
 		const FKawaiiPhysicsSimpleWorldCollisionSettings& Lhs,
 		const FKawaiiPhysicsSimpleWorldCollisionSettings& Rhs)
 	{
@@ -35,7 +50,7 @@ namespace
 			&& Lhs.bGatherFamilyMembers == Rhs.bGatherFamilyMembers;
 	}
 
-	FKawaiiPhysicsSharedPublishInputs MakePublishInputs(
+	static FKawaiiPhysicsSharedPublishInputs MakePublishInputs(
 		bool bEnabled,
 		const FKawaiiPhysicsSimpleWorldCollisionSettings& SimpleWorld,
 		bool bWindEnabled,
@@ -50,7 +65,7 @@ namespace
 		Inputs.SharedWind = SharedWind;
 		return Inputs;
 	}
-}
+} // namespace AnimNodeKawaiiPhysicsSharedPublisherPrivate
 
 void FKawaiiPhysicsSharedPublishHelper::SetSourceID(uint64 InSourceID)
 {
@@ -160,7 +175,7 @@ FKawaiiPhysicsSharedPublishHelper::FInputChangeFlags FKawaiiPhysicsSharedPublish
 		bEffectiveEnabled = Inputs.bEnabled;
 		Changes.bEnabledChanged = true;
 	}
-	if (!AreSimpleWorldSettingsEqual(Previous.SimpleWorld, Inputs.SimpleWorld))
+	if (!AnimNodeKawaiiPhysicsSharedPublisherPrivate::AreSimpleWorldSettingsEqual(Previous.SimpleWorld, Inputs.SimpleWorld))
 	{
 		EffectiveSimpleWorldSettings = Inputs.SimpleWorld;
 		Changes.bSimpleWorldSettingsChanged = true;
@@ -238,8 +253,8 @@ bool FKawaiiPhysicsSharedPublishHelper::Update(
 			: Inputs.SharedWind->TimeScale;
 		if (bCarriedEnabled)
 		{
-			Inputs.SharedWind->RuntimeState->Time += EffectiveDeltaTime * CarriedTimeScale;
-			Inputs.SharedWind->RuntimeState->UnscaledTime += EffectiveDeltaTime;
+			AnimNodeKawaiiPhysicsSharedPublisherPrivate::AdvanceSharedWindClock(
+				*Inputs.SharedWind->RuntimeState, EffectiveDeltaTime, CarriedTimeScale);
 		}
 	}
 
@@ -260,7 +275,7 @@ bool FKawaiiPhysicsSharedPublishHelper::Update(
 		//（風の Time 積算が UPROPERTY の Enabled 変化に同フレームで追従するため）。
 		const FInputChangeFlags InputChanges = ApplyInputChanges(Inputs);
 
-		// 同フレームに UPROPERTY 変化と Pending 要求が競合したら UPROPERTY 値が勝つ（docs §5-(b) 手順 2）。
+		// 同フレームに UPROPERTY 変化と Pending 要求が競合したら UPROPERTY 値が勝つ。
 		// Pending 消費の後に当フレームの変化分だけを戻す（変化していない項目は Pending の上書きを残す）
 		const auto ReapplyChangedInputs = [&]()
 		{
@@ -276,9 +291,9 @@ bool FKawaiiPhysicsSharedPublishHelper::Update(
 
 		if (!Inputs.SharedWind && WindRuntimeState.IsValid() && Inputs.bWindEnabled && bEffectiveEnabled)
 		{
-			// SharedWind 本体が無い既存テスト互換経路では、従来どおり publish 前に Time だけを直接進める。
-			WindRuntimeState->Time += EffectiveDeltaTime * Inputs.WindTimeScale;
-			WindRuntimeState->UnscaledTime += EffectiveDeltaTime;
+			// SharedWind を渡さない呼び出し（自動テスト用）では、publish 前に Time だけを進める。
+			AnimNodeKawaiiPhysicsSharedPublisherPrivate::AdvanceSharedWindClock(
+				*WindRuntimeState, EffectiveDeltaTime, Inputs.WindTimeScale);
 		}
 
 		FKawaiiPhysicsSimpleWorldCollisionDesc Desc;
@@ -305,10 +320,10 @@ bool FKawaiiPhysicsSharedPublishHelper::Update(
 			if (Inputs.SharedWind)
 			{
 				State.Wind.Params = Inputs.SharedWind->BuildSharedWindParams();
-				// ActiveGust はこの直前の ConsumePendingRequests と同じ Worker 上でのみ更新されるため、ここでは Mutex を取らない。
-				State.Wind.ActiveGust = Inputs.SharedWind->RuntimeState.IsValid()
-					? Inputs.SharedWind->RuntimeState->ActiveGust
-					: FKawaiiProceduralWindActiveGust();
+				// Gusts はこの直前の ConsumePendingRequests と同じ Worker 上でのみ更新されるため、ここでは Mutex を取らない。
+				State.Wind.Gusts = Inputs.SharedWind->RuntimeState.IsValid()
+					? Inputs.SharedWind->RuntimeState->Gusts
+					: FKawaiiProceduralWindGusts();
 			}
 		};
 
@@ -321,7 +336,7 @@ bool FKawaiiPhysicsSharedPublishHelper::Update(
 			if (PublisherEntry->ConsumePendingPublisherRequests(Pending))
 			{
 				// 実効値への上書き。当フレームに同じ項目の UPROPERTY も変わっていれば、
-				// この後の ReapplyChangedInputs が UPROPERTY 値へ戻す（docs §5-(b) 手順 2）
+				// この後の ReapplyChangedInputs が UPROPERTY 値へ戻す
 				if (Pending.Enabled.IsSet())
 				{
 					bEffectiveEnabled = Pending.Enabled.GetValue();
@@ -363,7 +378,11 @@ bool FKawaiiPhysicsSharedPublishHelper::Update(
 					}
 				}
 
+				// Time は Update の冒頭で当フレーム分まで進め済みなので、取り込みの前に終わった突風を外す
+				//（残したままだと上限 8 の判定で、まだ吹いている最古の突風を捨ててしまう）
+				Inputs.SharedWind->RemoveExpiredGusts();
 				Inputs.SharedWind->ConsumePendingRequests();
+				Inputs.SharedWind->RemoveExpiredGusts();
 				// Time は当フレーム分まで Update の冒頭で進め済み。ここで新しい TimeScale / 有効フラグを掛け直すと、
 				// 先に評価された消費側が旧 scale で外挿した値より手前を publish して巻き戻す
 				Inputs.SharedWind->RecordScopeSample();
@@ -565,7 +584,7 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::Initialize_AnyThread(const FAnimati
 	bReinitRequested.store(true, std::memory_order_release);
 	InitializeHelper();
 	Helper->ResetEffectiveValues(
-		MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale, &SharedWind));
+		AnimNodeKawaiiPhysicsSharedPublisherPrivate::MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale, &SharedWind));
 }
 
 void FAnimNode_KawaiiPhysicsSharedPublisher::CacheBones_AnyThread(const FAnimationCacheBonesContext& Context)
@@ -676,7 +695,7 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::PreUpdate(const UAnimInstance* InAn
 			if (bReinit)
 			{
 				Helper->ResetEffectiveValues(
-					MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale, &SharedWind));
+					AnimNodeKawaiiPhysicsSharedPublisherPrivate::MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale, &SharedWind));
 			}
 			if (Helper->NeedsSimpleWorldEntryReacquire())
 			{
@@ -761,7 +780,7 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::PreUpdate(const UAnimInstance* InAn
 	Helper->SetEntries(PublisherEntry, SimpleWorldEntry, TWeakObjectPtr<const USkeletalMeshComponent>(SkelComp),
 	                   !bOwnedByOther);
 	Helper->ResetEffectiveValues(
-		MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale, &SharedWind));
+		AnimNodeKawaiiPhysicsSharedPublisherPrivate::MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale, &SharedWind));
 }
 
 void FAnimNode_KawaiiPhysicsSharedPublisher::Update_AnyThread(const FAnimationUpdateContext& Context)
@@ -770,7 +789,7 @@ void FAnimNode_KawaiiPhysicsSharedPublisher::Update_AnyThread(const FAnimationUp
 	Source.Update(Context);
 
 	FKawaiiPhysicsSharedPublishInputs Inputs =
-		MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale, &SharedWind);
+		AnimNodeKawaiiPhysicsSharedPublisherPrivate::MakePublishInputs(bEnabled, SimpleWorldCollision, SharedWind.bIsEnabled, SharedWind.TimeScale, &SharedWind);
 	Inputs.GameTimeSeconds = CachedWindGameTimeSeconds;
 	Helper->Update(
 		Inputs,

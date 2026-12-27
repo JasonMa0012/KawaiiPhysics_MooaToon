@@ -45,10 +45,11 @@
 #include "Widgets/Input/SSegmentedControl.h"
 #include "Widgets/Layout/SUniformGridPanel.h"
 #include "Widgets/Layout/SSeparator.h"
-
-#if ENGINE_MAJOR_VERSION >= 5 && ENGINE_MINOR_VERSION >= 6
+// Mooa KawaiiPhysics Editor: Include the Slate box declarations used by the node widgets.
 #include "Widgets/SBoxPanel.h"
-#include "Widgets/Layout/SSeparator.h"
+// Mooa End
+
+#if !UE_VERSION_OLDER_THAN(5, 6, 0)
 #include "Animation/AnimInstance.h"
 #endif
 
@@ -56,7 +57,7 @@
 
 #define LOCTEXT_NAMESPACE "KawaiiPhysics"
 
-namespace
+namespace AnimGraphNodeKawaiiPhysicsPrivate
 {
 	const TCHAR* const CategoryFilterConfigSection = TEXT("KawaiiPhysicsEd");
 	const TCHAR* const CategoryFilterConfigKey = TEXT("NodeDetailsCategoryFilter");
@@ -158,12 +159,14 @@ namespace
 		}
 	}
 
-	bool IsAnimNodePropertyDifferent(const FAnimNode_KawaiiPhysics& Left,
-	                                 const FAnimNode_KawaiiPhysics& Right,
-	                                 const FName PropertyName)
+	// CopyNodeDataToPreviewNode が一律に写すプロパティか。実行時の値（Transient）と、個別の手順で写すものは除く
+	bool ShouldCopyPropertyToPreview(const FProperty& Property)
 	{
-		const FProperty* Property = FindFProperty<FProperty>(FAnimNode_KawaiiPhysics::StaticStruct(), PropertyName);
-		return Property && !Property->Identical_InContainer(&Left, &Right);
+		const FName PropertyName = Property.GetFName();
+		return Property.HasAnyPropertyFlags(CPF_Edit) && !Property.HasAnyPropertyFlags(CPF_Transient) &&
+			PropertyName != GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, ExternalForces) &&
+			PropertyName != GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, CustomExternalForces) &&
+			PropertyName != GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, bNeedWarmUp);
 	}
 
 	void FocusKawaiiPhysicsGraphNode(UEdGraphNode* GraphNode)
@@ -318,7 +321,7 @@ namespace
 			OwnerStruct != FKawaiiPhysics_ExternalForce::StaticStruct() &&
 			OwnerStruct != FKawaiiPhysics_ExternalForce_ProceduralWind::StaticStruct();
 	}
-}
+} // namespace AnimGraphNodeKawaiiPhysicsPrivate
 
 // ----------------------------------------------------------------------------
 UAnimGraphNode_KawaiiPhysics::UAnimGraphNode_KawaiiPhysics(const FObjectInitializer& ObjectInitializer)
@@ -405,13 +408,13 @@ void UAnimGraphNode_KawaiiPhysics::PostEditChangeProperty(struct FPropertyChange
 	// 複製/貼り付け等でGuidが重複しうるため一意化する（EditModeのGuid削除が誤削除しないように）
 	EnsureUniqueCollisionGuids();
 
-	Node.ModifyBones.Empty();
-	ReconstructNode();
+	// ピンに関わる編集の ReconstructNode は親クラスが行う。ここで毎回呼ぶと、スライダー操作のたびに
+	// グラフ全体のウィジェットが作り直される（タイトルは親クラスの表示キャッシュ破棄で更新される）
 }
 
 void UAnimGraphNode_KawaiiPhysics::PostEditChangeChainProperty(FPropertyChangedChainEvent& PropertyChangedEvent)
 {
-	// 既定実装が PostEditChangeProperty（ReconstructNode 等）を呼ぶため先に通す
+	// 既定実装が PostEditChangeProperty を呼ぶため先に通す
 	Super::PostEditChangeChainProperty(PropertyChangedEvent);
 	PushProceduralWindEditToLiveInstance(PropertyChangedEvent);
 }
@@ -419,7 +422,7 @@ void UAnimGraphNode_KawaiiPhysics::PostEditChangeChainProperty(FPropertyChangedC
 void UAnimGraphNode_KawaiiPhysics::PushProceduralWindEditToLiveInstance(
 	const FPropertyChangedChainEvent& PropertyChangedEvent)
 {
-	if (!IsProceduralWindExternalForcesEdit(PropertyChangedEvent))
+	if (!AnimGraphNodeKawaiiPhysicsPrivate::IsProceduralWindExternalForcesEdit(PropertyChangedEvent))
 	{
 		return;
 	}
@@ -473,7 +476,7 @@ void UAnimGraphNode_KawaiiPhysics::PushProceduralWindEditToLiveInstance(
 		return;
 	}
 
-	if (IsOtherExternalForceStructProperty(PropertyChangedEvent.Property))
+	if (AnimGraphNodeKawaiiPhysicsPrivate::IsOtherExternalForceStructProperty(PropertyChangedEvent.Property))
 	{
 		return;
 	}
@@ -490,8 +493,10 @@ void UAnimGraphNode_KawaiiPhysics::PostLoad()
 {
 	Super::PostLoad();
 
-	// 本修正以前に複製された古いデータが重複Guidを持つ場合に備え、ロード時にも一意化する
+	// v1.21.0 より前に保存されたデータは重複Guidを持つことがあるため、ロード時にも一意化する
 	EnsureUniqueCollisionGuids();
+
+	bLastCopiedNeedWarmUp = Node.bNeedWarmUp;
 }
 
 FEditorModeID UAnimGraphNode_KawaiiPhysics::GetEditorMode() const
@@ -525,89 +530,57 @@ void UAnimGraphNode_KawaiiPhysics::CopyNodeDataToPreviewNode(FAnimNode_Base* Ani
 	FAnimNode_KawaiiPhysics* KawaiiPhysics = static_cast<FAnimNode_KawaiiPhysics*>(AnimNode);
 
 	// pushing properties to preview instance, for live editing
-	// Default
-	KawaiiPhysics->RootBone = Node.RootBone;
-	KawaiiPhysics->ExcludeBones = Node.ExcludeBones;
-	KawaiiPhysics->AdditionalRootBones = Node.AdditionalRootBones;
-	KawaiiPhysics->TargetFramerate = Node.TargetFramerate;
-
-	// Physics Settings
-	KawaiiPhysics->PhysicsSettings = Node.PhysicsSettings;
-	KawaiiPhysics->DampingCurveData = Node.DampingCurveData;
-	KawaiiPhysics->WorldDampingLocationCurveData = Node.WorldDampingLocationCurveData;
-	KawaiiPhysics->WorldDampingRotationCurveData = Node.WorldDampingRotationCurveData;
-	KawaiiPhysics->StiffnessCurveData = Node.StiffnessCurveData;
-	KawaiiPhysics->RadiusCurveData = Node.RadiusCurveData;
-	KawaiiPhysics->LimitAngleCurveData = Node.LimitAngleCurveData;
-	KawaiiPhysics->bUpdatePhysicsSettingsInGame = Node.bUpdatePhysicsSettingsInGame;
-	KawaiiPhysics->PlanarConstraint = Node.PlanarConstraint;
-	KawaiiPhysics->ResetBoneTransformWhenBoneNotFound = Node.ResetBoneTransformWhenBoneNotFound;
-
-	// DummyBone
-	KawaiiPhysics->DummyBoneLength = Node.DummyBoneLength;
-	KawaiiPhysics->BoneSubdivisionCount = Node.BoneSubdivisionCount;
-	KawaiiPhysics->bBoneSubdivisionCollisionOnly = Node.bBoneSubdivisionCollisionOnly;
-	KawaiiPhysics->bBoneSubdivisionDensifyByRadius = Node.bBoneSubdivisionDensifyByRadius;
-	KawaiiPhysics->BoneConstraintSubdivisionCount = Node.BoneConstraintSubdivisionCount;
-	KawaiiPhysics->BoneConstraintSubdivisionFeedbackScale = Node.BoneConstraintSubdivisionFeedbackScale;
-	KawaiiPhysics->BoneForwardAxis = Node.BoneForwardAxis;
-
-	// Limits
-	KawaiiPhysics->SphericalLimits = Node.SphericalLimits;
-	KawaiiPhysics->CapsuleLimits = Node.CapsuleLimits;
-	KawaiiPhysics->TaperedCapsuleLimits = Node.TaperedCapsuleLimits;
-	KawaiiPhysics->BoxLimits = Node.BoxLimits;
-	KawaiiPhysics->PlanarLimits = Node.PlanarLimits;
-	KawaiiPhysics->LimitsDataAsset = Node.LimitsDataAsset;
-	KawaiiPhysics->PhysicsAssetForLimits = Node.PhysicsAssetForLimits;
-	KawaiiPhysics->MirrorDataTableForLimits = Node.MirrorDataTableForLimits;
-	KawaiiPhysics->bSkipMirroredBoneWithExistingCollision = Node.bSkipMirroredBoneWithExistingCollision;
-
-	// Shared Collision
-	if (KawaiiPhysics->bSharedCollisionSource != Node.bSharedCollisionSource ||
-		KawaiiPhysics->bUseSharedCollision != Node.bUseSharedCollision ||
-		KawaiiPhysics->SharedCollisionGroupTag != Node.SharedCollisionGroupTag)
+	const EKawaiiPhysicsSimulationSpace OldSimulationSpace = KawaiiPhysics->SimulationSpace;
+	const float OldRadius = KawaiiPhysics->PhysicsSettings.Radius;
+	for (TFieldIterator<FProperty> It(FAnimNode_KawaiiPhysics::StaticStruct(), EFieldIteratorFlags::ExcludeSuper); It; ++It)
 	{
-		KawaiiPhysics->RequestSharedCollisionReinit();
-	}
-	KawaiiPhysics->bSharedCollisionSource = Node.bSharedCollisionSource;
-	KawaiiPhysics->bUseSharedCollision = Node.bUseSharedCollision;
-	KawaiiPhysics->SharedCollisionGroupTag = Node.SharedCollisionGroupTag;
-
-	// シンプルワールドコリジョン
-	const FName SimpleWorldCollisionPreviewProperties[] =
-	{
-		GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, bUseSimpleWorldCollision),
-		GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, SimpleWorldCollisionSource),
-		GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, SimpleWorldCollisionSharedTag),
-	};
-	for (const FName PropertyName : SimpleWorldCollisionPreviewProperties)
-	{
-		if (UKawaiiPhysicsLibrary::DoesNodePropertyRequireSimpleWorldCollisionReinit(PropertyName) &&
-			IsAnimNodePropertyDifferent(*KawaiiPhysics, Node, PropertyName))
+		const FProperty& Property = **It;
+		const FName PropertyName = Property.GetFName();
+		// ピンとして表示中の値はピン側で決まり、Node の値は使われない（古いままのことがある）
+		if (!AnimGraphNodeKawaiiPhysicsPrivate::ShouldCopyPropertyToPreview(Property) ||
+			FindPin(PropertyName, EGPD_Input))
 		{
-			KawaiiPhysics->RequestSimpleWorldCollisionReinit();
-			break;
+			continue;
 		}
-	}
-	KawaiiPhysics->bUseSimpleWorldCollision = Node.bUseSimpleWorldCollision;
-	KawaiiPhysics->SimpleWorldCollisionGatherInterval = Node.SimpleWorldCollisionGatherInterval;
-	KawaiiPhysics->SimpleWorldCollisionObjectTypes = Node.SimpleWorldCollisionObjectTypes;
-	KawaiiPhysics->SimpleWorldCollisionConvexFallbackShape = Node.SimpleWorldCollisionConvexFallbackShape;
-	KawaiiPhysics->bOverrideSimpleWorldCollisionGatherRadius = Node.bOverrideSimpleWorldCollisionGatherRadius;
-	KawaiiPhysics->SimpleWorldCollisionGatherRadius = Node.SimpleWorldCollisionGatherRadius;
-	KawaiiPhysics->bSimpleWorldCollisionGroundCollision = Node.bSimpleWorldCollisionGroundCollision;
-	KawaiiPhysics->SimpleWorldCollisionSkeletalMeshCollision = Node.SimpleWorldCollisionSkeletalMeshCollision;
-	KawaiiPhysics->SimpleWorldCollisionSource = Node.SimpleWorldCollisionSource;
-	KawaiiPhysics->SimpleWorldCollisionSharedTag = Node.SimpleWorldCollisionSharedTag;
 
-	// ExternalForce
-	KawaiiPhysics->Gravity = Node.Gravity;
-	KawaiiPhysics->bUseLegacyGravity = Node.bUseLegacyGravity;
-	KawaiiPhysics->bUseDefaultGravityZProjectSetting = Node.bUseDefaultGravityZProjectSetting;
-	KawaiiPhysics->bUseWorldSpaceGravity = Node.bUseWorldSpaceGravity;
-	KawaiiPhysics->SimpleExternalForce = Node.SimpleExternalForce;
-	KawaiiPhysics->bUseWorldSpaceSimpleExternalForce = Node.bUseWorldSpaceSimpleExternalForce;
+		const void* NodeValue = Property.ContainerPtrToValuePtr<void>(&Node);
+		void* PreviewValue = Property.ContainerPtrToValuePtr<void>(KawaiiPhysics);
+		if (!UKawaiiPhysicsLibrary::AreNodePropertySettingsIdentical(&Property, PreviewValue, NodeValue))
+		{
+			// ボーンの作り直しなどは、実行時の設定変更と同じ規則で、変わったプロパティに必要な分だけ要求する
+			UKawaiiPhysicsLibrary::RequestNodeReinitForChangedProperty(*KawaiiPhysics, PropertyName);
+			if (PropertyName == GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, SimulationBaseBone) &&
+				OldSimulationSpace == EKawaiiPhysicsSimulationSpace::BaseBoneSpace)
+			{
+				// ボーンの位置は旧基準ボーン空間の値なので引き継げない
+				KawaiiPhysics->RequestModifyBonesReinit();
+			}
+		}
+		else if (PropertyName == GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, SyncBones))
+		{
+			// 実行時に作った対象一覧を消さない
+			continue;
+		}
+		Property.CopyCompleteValue(PreviewValue, NodeValue);
+	}
+	// bridge ダミーの要否は構築時の Radius で決まる（ApplyPresetDataAssetToNode と同じ）
+	if (KawaiiPhysics->BoneConstraintSubdivisionCount > 0 &&
+		!FMath::IsNearlyEqual(OldRadius, KawaiiPhysics->PhysicsSettings.Radius))
+	{
+		KawaiiPhysics->RequestModifyBonesReinit();
+	}
+	// 写したボーン参照は番号が未解決。PIE 中は評価ごとの初期化も走らない
+	KawaiiPhysics->RequestBoneReferencesReinit();
+	// bUpdatePhysicsSettingsInGame が無効でも編集を反映する
+	KawaiiPhysics->RequestPhysicsSettingsRefresh();
+
+	// 実行時に消費されるフラグなので、設定が変わったときだけ写す（毎回写すと編集のたびに空回しが走る）
+	if (bLastCopiedNeedWarmUp != Node.bNeedWarmUp)
+	{
+		bLastCopiedNeedWarmUp = Node.bNeedWarmUp;
+		KawaiiPhysics->bNeedWarmUp = Node.bNeedWarmUp;
+	}
+
 	// ExternalForces は丸ごと代入すると FInstancedStruct が破棄→再構築され、ProceduralWind の
 	// RuntimeState（シミュレーション時刻・gust・Pending 要求）が失われる。形状（要素数と型）が
 	// 一致している間は既存メモリへの in-place コピーでプロパティのみ同期し、実行中状態を保持する
@@ -618,8 +591,16 @@ void UAnimGraphNode_KawaiiPhysics::CopyNodeDataToPreviewNode(FAnimNode_Base* Ani
 			if (const UScriptStruct* ScriptStruct =
 				KawaiiPhysicsEdUtils::GetExternalForceScriptStruct(Node.ExternalForces[Index]))
 			{
+				// 初期化済みの印はコピーで上書きしない（ProceduralWind の Initialize は実行中の状態を消すため）
+				const FKawaiiPhysics_ExternalForce* PreviewForce =
+					KawaiiPhysics->ExternalForces[Index].GetPtr<FKawaiiPhysics_ExternalForce>();
+				const bool bWasInitialized = PreviewForce && PreviewForce->IsRuntimeInitialized();
 				ScriptStruct->CopyScriptStruct(KawaiiPhysics->ExternalForces[Index].GetMutableMemory(),
 				                               Node.ExternalForces[Index].GetMemory());
+				if (bWasInitialized)
+				{
+					KawaiiPhysics->ExternalForces[Index].GetMutable<FKawaiiPhysics_ExternalForce>().MarkRuntimeInitialized();
+				}
 			}
 		}
 	}
@@ -629,29 +610,6 @@ void UAnimGraphNode_KawaiiPhysics::CopyNodeDataToPreviewNode(FAnimNode_Base* Ani
 		KawaiiPhysics->ExternalForces = Node.ExternalForces;
 	}
 	KawaiiPhysics->CustomExternalForces = Node.CustomExternalForces;
-
-	// Wind
-	KawaiiPhysics->bEnableWind = Node.bEnableWind;
-	KawaiiPhysics->WindScale = Node.WindScale;
-	KawaiiPhysics->WindDirectionNoiseAngle = Node.WindDirectionNoiseAngle;
-
-	// BoneConstraint
-	KawaiiPhysics->BoneConstraintGlobalComplianceType = Node.BoneConstraintGlobalComplianceType;
-	KawaiiPhysics->BoneConstraintIterationCountBeforeCollision = Node.BoneConstraintIterationCountBeforeCollision;
-	KawaiiPhysics->BoneConstraintIterationCountAfterCollision = Node.BoneConstraintIterationCountAfterCollision;
-	KawaiiPhysics->bAutoAddChildDummyBoneConstraint = Node.bAutoAddChildDummyBoneConstraint;
-	KawaiiPhysics->BoneConstraints = Node.BoneConstraints;
-	KawaiiPhysics->BoneConstraintsDataAsset = Node.BoneConstraintsDataAsset;
-
-	// SimulationSpace
-	KawaiiPhysics->SimulationSpace = Node.SimulationSpace;
-	KawaiiPhysics->SimulationBaseBone = Node.SimulationBaseBone;
-
-	// SyncBone
-	KawaiiPhysics->SyncBones = Node.SyncBones;
-
-	// Reset for sync without compile
-	KawaiiPhysics->ModifyBones.Empty();
 }
 
 void UAnimGraphNode_KawaiiPhysics::CustomizeDetailTools(IDetailLayoutBuilder& DetailBuilder)
@@ -659,7 +617,7 @@ void UAnimGraphNode_KawaiiPhysics::CustomizeDetailTools(IDetailLayoutBuilder& De
 	IDetailCategoryBuilder& ViewportCategory = DetailBuilder.EditCategory(
 		KawaiiPhysicsEditorCategoryNames::KawaiiPhysicsTools,
 		LOCTEXT("KawaiiPhysicsToolsCategory", "Kawaii Physics Tools"));
-	const FName SelectedFilterGroupId = ReadKawaiiPhysicsCategoryFilter();
+	const FName SelectedFilterGroupId = AnimGraphNodeKawaiiPhysicsPrivate::ReadKawaiiPhysicsCategoryFilter();
 	IDetailLayoutBuilder* LayoutBuilder = &DetailBuilder;
 
 	// カテゴリの表示範囲をワンクリックで切り替えるため、独立したカテゴリにフィルタチップを置く。
@@ -673,13 +631,13 @@ void UAnimGraphNode_KawaiiPhysics::CustomizeDetailTools(IDetailLayoutBuilder& De
 		.Value(SelectedFilterGroupId)
 		.OnValueChanged_Lambda([LayoutBuilder](const FName NewFilterGroupId)
 		{
-			const FName NormalizedFilterGroupId = NormalizeCategoryFilterGroupId(NewFilterGroupId);
+			const FName NormalizedFilterGroupId = AnimGraphNodeKawaiiPhysicsPrivate::NormalizeCategoryFilterGroupId(NewFilterGroupId);
 			const FString SavedFilterValue = NormalizedFilterGroupId.IsNone()
 				                                 ? FString()
 				                                 : NormalizedFilterGroupId.ToString();
 			if (GConfig)
 			{
-				GConfig->SetString(CategoryFilterConfigSection, CategoryFilterConfigKey, *SavedFilterValue,
+				GConfig->SetString(AnimGraphNodeKawaiiPhysicsPrivate::CategoryFilterConfigSection, AnimGraphNodeKawaiiPhysicsPrivate::CategoryFilterConfigKey, *SavedFilterValue,
 				                   GEditorPerProjectIni);
 				GConfig->Flush(false, GEditorPerProjectIni);
 			}
@@ -959,7 +917,7 @@ void UAnimGraphNode_KawaiiPhysics::CustomizeDetails(IDetailLayoutBuilder& Detail
 {
 	Super::CustomizeDetails(DetailBuilder);
 
-	const FName SelectedFilterGroupId = ReadKawaiiPhysicsCategoryFilter();
+	const FName SelectedFilterGroupId = AnimGraphNodeKawaiiPhysicsPrivate::ReadKawaiiPhysicsCategoryFilter();
 
 	CustomizeDetailTools(DetailBuilder);
 	CustomizeDetailDebugVisualizations(DetailBuilder);
@@ -1007,7 +965,7 @@ void UAnimGraphNode_KawaiiPhysics::CustomizeDetails(IDetailLayoutBuilder& Detail
 				}));
 	}
 
-	if (IsUsingSharedSimpleWorldCollisionPublisher(Node))
+	if (AnimGraphNodeKawaiiPhysicsPrivate::IsUsingSharedSimpleWorldCollisionPublisher(Node))
 	{
 		IDetailCategoryBuilder& SimpleWorldCategory = DetailBuilder.EditCategory(
 			KawaiiPhysicsEditorCategoryNames::CollisionSimpleWorldCollision);
@@ -1022,7 +980,7 @@ void UAnimGraphNode_KawaiiPhysics::CustomizeDetails(IDetailLayoutBuilder& Detail
 					        "Gather settings are provided by Shared Publisher ({0})"),
 					FText::FromString(Node.SimpleWorldCollisionSharedTag.ToString()));
 
-		AddGoToSharedPublisherRow(
+		AnimGraphNodeKawaiiPhysicsPrivate::AddGoToSharedPublisherRow(
 			SimpleWorldCategory,
 			DetailBuilder,
 			this,
@@ -1039,7 +997,7 @@ void UAnimGraphNode_KawaiiPhysics::CustomizeDetails(IDetailLayoutBuilder& Detail
 	if (KawaiiPhysicsEdUtils::IsUsingSharedWindPublisher(Node, SharedWindTag, bSharedWindAuto))
 	{
 		TArray<FGameplayTag> SharedWindTags;
-		CollectSharedWindPublisherTags(Node, SharedWindTags);
+		AnimGraphNodeKawaiiPhysicsPrivate::CollectSharedWindPublisherTags(Node, SharedWindTags);
 		const FText MixedTagSuffix = SharedWindTags.Num() >= 2
 			                             ? FText::Format(
 				                             LOCTEXT("SharedWindFirstOfSuffix", " (first of {0})"),
@@ -1058,7 +1016,7 @@ void UAnimGraphNode_KawaiiPhysics::CustomizeDetails(IDetailLayoutBuilder& Detail
 					FText::FromString(SharedWindTag.ToString()),
 					MixedTagSuffix);
 
-		AddGoToSharedPublisherRow(
+		AnimGraphNodeKawaiiPhysicsPrivate::AddGoToSharedPublisherRow(
 			ExternalForceCategory,
 			DetailBuilder,
 			this,
@@ -1090,7 +1048,7 @@ void UAnimGraphNode_KawaiiPhysics::CustomizeDetails(IDetailLayoutBuilder& Detail
 		]
 	];
 
-	HideCategoriesOutsideFilter(DetailBuilder, SelectedFilterGroupId);
+	AnimGraphNodeKawaiiPhysicsPrivate::HideCategoriesOutsideFilter(DetailBuilder, SelectedFilterGroupId);
 
 	// 編集したカテゴリは自動で上に移動するため、すべてのカテゴリ順を固定する。
 	auto CategorySorter = [](const TMap<FName, IDetailCategoryBuilder*>& Categories)
@@ -1216,7 +1174,7 @@ UPackage* UAnimGraphNode_KawaiiPhysics::CreateDataAssetPackage(const FText& Dial
 void UAnimGraphNode_KawaiiPhysics::ShowExportAssetNotification(UObject* NewAsset,
                                                                FText NotificationText)
 {
-	ShowKawaiiPhysicsAssetNotification(NewAsset, NotificationText, LOCTEXT("OpenCreatedAsset", "Open Created Asset"),
+	AnimGraphNodeKawaiiPhysicsPrivate::ShowKawaiiPhysicsAssetNotification(NewAsset, NotificationText, LOCTEXT("OpenCreatedAsset", "Open Created Asset"),
 	                                   SNotificationItem::CS_Success);
 }
 
@@ -1400,7 +1358,7 @@ void UAnimGraphNode_KawaiiPhysics::ApplyPresetDataAsset()
 	UKawaiiPhysicsPresetDataAsset* Preset = Cast<UKawaiiPhysicsPresetDataAsset>(SelectedAssets[0].GetAsset());
 	if (!Preset)
 	{
-		ShowKawaiiPhysicsNotification(
+		AnimGraphNodeKawaiiPhysicsPrivate::ShowKawaiiPhysicsNotification(
 			LOCTEXT("ApplyPresetLoadFailed", "Failed to load selected Kawaii Physics preset."),
 			SNotificationItem::CS_Fail);
 		return;
@@ -1428,7 +1386,7 @@ void UAnimGraphNode_KawaiiPhysics::ApplyPresetDataAsset()
 	// PresetをGraphNodeへ適用し、失敗時は対象Presetを開ける通知で中断する。
 	if (!UKawaiiPhysicsEditorLibrary::ApplyPresetToGraphNode(Handle, Preset, Options))
 	{
-		ShowKawaiiPhysicsAssetNotification(
+		AnimGraphNodeKawaiiPhysicsPrivate::ShowKawaiiPhysicsAssetNotification(
 			Preset,
 			FText::Format(LOCTEXT("ApplyPresetFailed", "Failed to apply Preset: {0}"),
 			              FText::FromString(Preset->GetName())),
@@ -1457,7 +1415,7 @@ void UAnimGraphNode_KawaiiPhysics::ApplyPresetDataAsset()
 
 	// 警告を含む成功は見落とし防止のためCS_Failスタイルで表示する。
 	const bool bHasWarning = bSkeletonMismatch || !Preset->TargetsNodeTag(Node.KawaiiPhysicsTag);
-	ShowKawaiiPhysicsAssetNotification(
+	AnimGraphNodeKawaiiPhysicsPrivate::ShowKawaiiPhysicsAssetNotification(
 		Preset,
 		FText::FromString(NotificationMessage),
 		LOCTEXT("OpenAppliedPresetAsset", "Open Preset"),
@@ -1471,7 +1429,7 @@ void UAnimGraphNode_KawaiiPhysics::CheckPresetDiff()
 
 	if (Snapshots.IsEmpty())
 	{
-		ShowKawaiiPhysicsNotification(
+		AnimGraphNodeKawaiiPhysicsPrivate::ShowKawaiiPhysicsNotification(
 			LOCTEXT("NoPresetTargetsNodeTag", "No preset targets this node's tag."),
 			SNotificationItem::CS_Fail);
 		return;
@@ -1500,7 +1458,7 @@ void UAnimGraphNode_KawaiiPhysics::CheckPresetDiff()
 		       *Node.KawaiiPhysicsTag.ToString(),
 		       *Snapshot->PresetPath.ToString(),
 		       Snapshot->DiffCount,
-		       *JoinPropertyNames(DiffProperties));
+		       *AnimGraphNodeKawaiiPhysicsPrivate::JoinPropertyNames(DiffProperties));
 	}
 
 	// 差分タブのコンテキストラベル（ノードタイトル＋AnimBlueprint名＋Tag）を組み立てる。
@@ -1529,7 +1487,7 @@ void UAnimGraphNode_KawaiiPhysics::OpenWindScopeWindow(int32 ExternalForceIndex)
 		// ExternalForcesから最初のProceduralWindを探す
 		for (int32 Index = 0; Index < Node.ExternalForces.Num(); ++Index)
 		{
-			if (IsProceduralWindExternalForce(Node.ExternalForces[Index]))
+			if (AnimGraphNodeKawaiiPhysicsPrivate::IsProceduralWindExternalForce(Node.ExternalForces[Index]))
 			{
 				ExternalForceIndex = Index;
 				break;
@@ -1591,7 +1549,7 @@ void UAnimGraphNode_KawaiiPhysics::GetNodeContextMenuActions(UToolMenu* Menu, UG
 		FSlateIcon(),
 		FUIAction(FExecuteAction::CreateUObject(MutableThis, &UAnimGraphNode_KawaiiPhysics::ApplyPresetDataAsset)));
 
-	if (IsUsingSharedSimpleWorldCollisionPublisher(Node))
+	if (AnimGraphNodeKawaiiPhysicsPrivate::IsUsingSharedSimpleWorldCollisionPublisher(Node))
 	{
 		Section.AddMenuEntry(
 			"KawaiiPhysicsGoToSharedPublisher",
@@ -1603,7 +1561,7 @@ void UAnimGraphNode_KawaiiPhysics::GetNodeContextMenuActions(UToolMenu* Menu, UG
 			{
 				if (UAnimGraphNode_KawaiiPhysics* GraphNode = WeakThis.Get())
 				{
-					FocusSharedPublisherGraphNodeByTag(GraphNode, GraphNode->Node.SimpleWorldCollisionSharedTag);
+					AnimGraphNodeKawaiiPhysicsPrivate::FocusSharedPublisherGraphNodeByTag(GraphNode, GraphNode->Node.SimpleWorldCollisionSharedTag);
 				}
 			})));
 	}
@@ -1624,7 +1582,7 @@ void UAnimGraphNode_KawaiiPhysics::GetNodeContextMenuActions(UToolMenu* Menu, UG
 				{
 					if (UAnimGraphNode_KawaiiPhysics* GraphNode = WeakThis.Get())
 					{
-						FocusSharedPublisherGraphNodeByTag(GraphNode, SharedWindTag);
+						AnimGraphNodeKawaiiPhysicsPrivate::FocusSharedPublisherGraphNodeByTag(GraphNode, SharedWindTag);
 					}
 				})));
 	}
@@ -1632,7 +1590,7 @@ void UAnimGraphNode_KawaiiPhysics::GetNodeContextMenuActions(UToolMenu* Menu, UG
 	TArray<int32> ProceduralWindExternalForceIndices;
 	for (int32 Index = 0; Index < Node.ExternalForces.Num(); ++Index)
 	{
-		if (IsProceduralWindExternalForce(Node.ExternalForces[Index]))
+		if (AnimGraphNodeKawaiiPhysicsPrivate::IsProceduralWindExternalForce(Node.ExternalForces[Index]))
 		{
 			ProceduralWindExternalForceIndices.Add(Index);
 		}

@@ -4,6 +4,7 @@
 
 #include "Animation/MirrorDataTable.h"
 #include "AnimationRuntime.h"
+#include "KawaiiPhysicsAngleLimit.h"
 #include "KawaiiPhysicsMirrorUtils.h"
 #include "KawaiiPhysicsMirrorTableCache.h"
 #include "KawaiiPhysicsCollisionBuffer.h"
@@ -42,7 +43,7 @@
 extern TAutoConsoleVariable<int32> CVarSharedCollisionInitRetryThreshold;
 extern TAutoConsoleVariable<int32> CVarSharedCollisionInitRetryThrottleInterval;
 
-namespace
+namespace AnimNodeKawaiiPhysicsCollisionPrivate
 {
 	// 相似変換と判定する相対許容。double の FTransform / FQuat 合成の丸め誤差は 1e-15 程度なので十分な余裕がある。
 	// 高速経路は元の寸法をそのまま保つため、許容内の残差 ε は「ε × 写像の倍率 × 形状の寸法の和」のオーダーの包含不足に化ける
@@ -57,7 +58,7 @@ namespace
 		FVector AxisImages[3];
 	};
 
-	FLimitDimensionMapping ComputeLimitDimensionMapping(
+	static FLimitDimensionMapping ComputeLimitDimensionMapping(
 		const FAnimNode_KawaiiPhysics& Node, FComponentSpacePoseContext& Output,
 		EKawaiiPhysicsSimulationSpace From, EKawaiiPhysicsSimulationSpace To)
 	{
@@ -111,26 +112,26 @@ namespace
 		return Map;
 	}
 
-	void ApplyScaledSphereDimensions(
+	static void ApplyScaledSphereDimensions(
 		FSphericalLimit& Target, const FSphericalLimit& Source, const FLimitDimensionMapping& Map)
 	{
 		Target.Radius = Source.Radius * (Map.bUniform ? Map.UniformScale : Map.ConservativeScale);
 	}
 
 	template <typename LimitType, typename ConvertLocationType>
-	void ApplyScaledCapsuleAxis(
+	static void ApplyScaledCapsuleAxis(
 		LimitType& Target, const LimitType& Source, const FLimitDimensionMapping& Map,
-		ConvertLocationType ConvertLocation)
+		ConvertLocationType ConvertLocation, float SourceLength)
 	{
 		if (Map.bUniform)
 		{
 			// 相似変換では長さだけを拡縮し、呼び出し元が変換した位置と回転を保持する。
-			Target.Length = Source.Length * Map.UniformScale;
+			Target.Length = SourceLength * Map.UniformScale;
 			return;
 		}
 
 		// 非一様な写像では端点を変換して中心・長さ・軸方向を求める。
-		const FVector Offset = Source.Rotation.GetAxisZ() * Source.Length * 0.5;
+		const FVector Offset = Source.Rotation.GetAxisZ() * SourceLength * 0.5;
 		const FVector Q0 = ConvertLocation(Source.Location + Offset);
 		const FVector Q1 = ConvertLocation(Source.Location - Offset);
 		const FVector Segment = Q0 - Q1;
@@ -145,42 +146,44 @@ namespace
 	}
 
 	template <typename ConvertLocationType>
-	void ApplyScaledCapsuleDimensions(
+	static void ApplyScaledCapsuleDimensions(
 		FCapsuleLimit& Target, const FCapsuleLimit& Source, const FLimitDimensionMapping& Map,
 		ConvertLocationType ConvertLocation)
 	{
 		Target.Radius = Source.Radius * (Map.bUniform ? Map.UniformScale : Map.ConservativeScale);
-		ApplyScaledCapsuleAxis(Target, Source, Map, ConvertLocation);
+		ApplyScaledCapsuleAxis(Target, Source, Map, ConvertLocation, Source.Length);
 	}
 
 	template <typename ConvertLocationType>
-	void ApplyScaledTaperedCapsuleDimensions(
+	static void ApplyScaledTaperedCapsuleDimensions(
 		FTaperedCapsuleLimit& Target, const FTaperedCapsuleLimit& Source, const FLimitDimensionMapping& Map,
 		ConvertLocationType ConvertLocation)
 	{
 		if (Map.bUniform)
 		{
-			Target.Radius0 = Source.Radius0 * Map.UniformScale;
-			Target.Radius1 = Source.Radius1 * Map.UniformScale;
+			Target.Radius0 = Source.GetClampedRadius0() * Map.UniformScale;
+			Target.Radius1 = Source.GetClampedRadius1() * Map.UniformScale;
 		}
 		else
 		{
 			// 非相似写像では点の線分への射影位置が変わり、ソルバが射影位置で補間する半径が細い端へ寄って包含が崩れ得る。
 			// 両端を大きい方の半径 × σ_max 上界にそろえ、像を包含する通常のカプセルとして扱う（保守側の近似）。
-			const float MaxRadius = FMath::Max(Source.Radius0, Source.Radius1) * Map.ConservativeScale;
+			const float MaxRadius =
+				FMath::Max(Source.GetClampedRadius0(), Source.GetClampedRadius1()) * Map.ConservativeScale;
 			Target.Radius0 = MaxRadius;
 			Target.Radius1 = MaxRadius;
 		}
-		ApplyScaledCapsuleAxis(Target, Source, Map, ConvertLocation);
+		ApplyScaledCapsuleAxis(Target, Source, Map, ConvertLocation, Source.GetEffectiveLength());
 	}
 
 	template <typename ConvertLocationType>
-	void ApplyScaledBoxDimensions(
+	static void ApplyScaledBoxDimensions(
 		FBoxLimit& Target, const FBoxLimit& Source, const FLimitDimensionMapping& Map, ConvertLocationType ConvertLocation)
 	{
+		const FVector ClampedExtent = Source.GetClampedExtent();
 		if (Map.bUniform)
 		{
-			Target.Extent = Source.Extent * Map.UniformScale;
+			Target.Extent = ClampedExtent * Map.UniformScale;
 			return;
 		}
 
@@ -190,9 +193,9 @@ namespace
 		for (int32 Corner = 0; Corner < 8; ++Corner)
 		{
 			const FVector Offset(
-				(Corner & 1) ? Source.Extent.X : -Source.Extent.X,
-				(Corner & 2) ? Source.Extent.Y : -Source.Extent.Y,
-				(Corner & 4) ? Source.Extent.Z : -Source.Extent.Z);
+				(Corner & 1) ? ClampedExtent.X : -ClampedExtent.X,
+				(Corner & 2) ? ClampedExtent.Y : -ClampedExtent.Y,
+				(Corner & 4) ? ClampedExtent.Z : -ClampedExtent.Z);
 			const FVector Position = ConvertLocation(Source.Location + Source.Rotation.RotateVector(Offset));
 			const FVector LocalPosition = InverseRotation.RotateVector(Position - Target.Location);
 			Extent = Extent.ComponentMax(LocalPosition.GetAbs());
@@ -200,7 +203,7 @@ namespace
 		Target.Extent = Extent;
 	}
 
-	void ApplyScaledConvexDimensions(
+	static void ApplyScaledConvexDimensions(
 		FKawaiiPhysicsConvexLimit& Target, const FKawaiiPhysicsConvexLimit& Source, const FLimitDimensionMapping& Map)
 	{
 		// 非一様スケールの凸は線形写像の σ_max 上界（ConservativeScale）による保守的な一様拡縮で近似する。
@@ -241,47 +244,47 @@ namespace
 	}
 
 	template <typename ConvertLocationType>
-	void ApplyScaledLimitDimensions(
+	static void ApplyScaledLimitDimensions(
 		FSphericalLimit& Target, const FSphericalLimit& Source, const FLimitDimensionMapping& Map, ConvertLocationType)
 	{
 		ApplyScaledSphereDimensions(Target, Source, Map);
 	}
 
 	template <typename ConvertLocationType>
-	void ApplyScaledLimitDimensions(
+	static void ApplyScaledLimitDimensions(
 		FCapsuleLimit& Target, const FCapsuleLimit& Source, const FLimitDimensionMapping& Map, ConvertLocationType ConvertLocation)
 	{
 		ApplyScaledCapsuleDimensions(Target, Source, Map, ConvertLocation);
 	}
 
 	template <typename ConvertLocationType>
-	void ApplyScaledLimitDimensions(
+	static void ApplyScaledLimitDimensions(
 		FTaperedCapsuleLimit& Target, const FTaperedCapsuleLimit& Source, const FLimitDimensionMapping& Map, ConvertLocationType ConvertLocation)
 	{
 		ApplyScaledTaperedCapsuleDimensions(Target, Source, Map, ConvertLocation);
 	}
 
 	template <typename ConvertLocationType>
-	void ApplyScaledLimitDimensions(
+	static void ApplyScaledLimitDimensions(
 		FBoxLimit& Target, const FBoxLimit& Source, const FLimitDimensionMapping& Map, ConvertLocationType ConvertLocation)
 	{
 		ApplyScaledBoxDimensions(Target, Source, Map, ConvertLocation);
 	}
 
 	template <typename ConvertLocationType>
-	void ApplyScaledLimitDimensions(
+	static void ApplyScaledLimitDimensions(
 		FKawaiiPhysicsConvexLimit& Target, const FKawaiiPhysicsConvexLimit& Source, const FLimitDimensionMapping& Map, ConvertLocationType)
 	{
 		ApplyScaledConvexDimensions(Target, Source, Map);
 	}
 
 	template <typename ConvertLocationType>
-	void ApplyScaledLimitDimensions(FPlanarLimit&, const FPlanarLimit&, const FLimitDimensionMapping&, ConvertLocationType)
+	static void ApplyScaledLimitDimensions(FPlanarLimit&, const FPlanarLimit&, const FLimitDimensionMapping&, ConvertLocationType)
 	{
 	}
 
 	template <typename LimitType, typename PostConvertType>
-	void AppendWorldLimitsToSimulationSpace(
+	static void AppendWorldLimitsToSimulationSpace(
 		const FAnimNode_KawaiiPhysics& Node,
 		FComponentSpacePoseContext& Output,
 		EKawaiiPhysicsSimulationSpace TargetSpace,
@@ -315,7 +318,7 @@ namespace
 	}
 
 	template <typename LimitType, typename PostConvertType>
-	bool RefreshWorldLimitsToSimulationSpaceInPlace(
+	static bool RefreshWorldLimitsToSimulationSpaceInPlace(
 		const FAnimNode_KawaiiPhysics& Node,
 		FComponentSpacePoseContext& Output,
 		EKawaiiPhysicsSimulationSpace TargetSpace,
@@ -354,7 +357,7 @@ namespace
 
 		return true;
 	}
-}
+} // namespace AnimNodeKawaiiPhysicsCollisionPrivate
 
 void KawaiiPhysicsSimpleWorldReadPath::AppendSharedCollisionDataToSimulationSpace(
 		const FAnimNode_KawaiiPhysics& Node,
@@ -378,24 +381,24 @@ void KawaiiPhysicsSimpleWorldReadPath::AppendSharedCollisionDataToSimulationSpac
 		Limit.UpdateRuntimeCache();
 	};
 
-	AppendWorldLimitsToSimulationSpace(Node, Output, TargetSpace, InData.SphericalLimits,
+	AnimNodeKawaiiPhysicsCollisionPrivate::AppendWorldLimitsToSimulationSpace(Node, Output, TargetSpace, InData.SphericalLimits,
 		OutSphericalLimits, NoOp);
-	AppendWorldLimitsToSimulationSpace(Node, Output, TargetSpace, InData.CapsuleLimits,
+	AnimNodeKawaiiPhysicsCollisionPrivate::AppendWorldLimitsToSimulationSpace(Node, Output, TargetSpace, InData.CapsuleLimits,
 		OutCapsuleLimits, NoOp);
-	AppendWorldLimitsToSimulationSpace(Node, Output, TargetSpace, InData.TaperedCapsuleLimits,
+	AnimNodeKawaiiPhysicsCollisionPrivate::AppendWorldLimitsToSimulationSpace(Node, Output, TargetSpace, InData.TaperedCapsuleLimits,
 		OutTaperedCapsuleLimits, NoOp);
-	AppendWorldLimitsToSimulationSpace(Node, Output, TargetSpace, InData.BoxLimits,
+	AnimNodeKawaiiPhysicsCollisionPrivate::AppendWorldLimitsToSimulationSpace(Node, Output, TargetSpace, InData.BoxLimits,
 		OutBoxLimits, NoOp);
 
 	if (OutPlanarLimits)
 	{
-		AppendWorldLimitsToSimulationSpace(Node, Output, TargetSpace, InData.PlanarLimits,
+		AnimNodeKawaiiPhysicsCollisionPrivate::AppendWorldLimitsToSimulationSpace(Node, Output, TargetSpace, InData.PlanarLimits,
 			*OutPlanarLimits, RecomputePlane);
 	}
 
 	if (OutConvexLimits)
 	{
-		AppendWorldLimitsToSimulationSpace(Node, Output, TargetSpace, InData.ConvexLimits,
+		AnimNodeKawaiiPhysicsCollisionPrivate::AppendWorldLimitsToSimulationSpace(Node, Output, TargetSpace, InData.ConvexLimits,
 			*OutConvexLimits, RecomputeConvexCache);
 	}
 }
@@ -426,15 +429,15 @@ bool KawaiiPhysicsSimpleWorldReadPath::RefreshSimulationSpaceLimitsInPlace(
 		return false;
 	}
 
-	RefreshWorldLimitsToSimulationSpaceInPlace(Node, Output, TargetSpace, InData.SphericalLimits,
+	AnimNodeKawaiiPhysicsCollisionPrivate::RefreshWorldLimitsToSimulationSpaceInPlace(Node, Output, TargetSpace, InData.SphericalLimits,
 		OutSphericalLimits, NoOp);
-	RefreshWorldLimitsToSimulationSpaceInPlace(Node, Output, TargetSpace, InData.CapsuleLimits,
+	AnimNodeKawaiiPhysicsCollisionPrivate::RefreshWorldLimitsToSimulationSpaceInPlace(Node, Output, TargetSpace, InData.CapsuleLimits,
 		OutCapsuleLimits, NoOp);
-	RefreshWorldLimitsToSimulationSpaceInPlace(Node, Output, TargetSpace, InData.TaperedCapsuleLimits,
+	AnimNodeKawaiiPhysicsCollisionPrivate::RefreshWorldLimitsToSimulationSpaceInPlace(Node, Output, TargetSpace, InData.TaperedCapsuleLimits,
 		OutTaperedCapsuleLimits, NoOp);
-	RefreshWorldLimitsToSimulationSpaceInPlace(Node, Output, TargetSpace, InData.BoxLimits,
+	AnimNodeKawaiiPhysicsCollisionPrivate::RefreshWorldLimitsToSimulationSpaceInPlace(Node, Output, TargetSpace, InData.BoxLimits,
 		OutBoxLimits, NoOp);
-	RefreshWorldLimitsToSimulationSpaceInPlace(Node, Output, TargetSpace, InData.ConvexLimits,
+	AnimNodeKawaiiPhysicsCollisionPrivate::RefreshWorldLimitsToSimulationSpaceInPlace(Node, Output, TargetSpace, InData.ConvexLimits,
 		OutConvexLimits, RecomputeConvexCache);
 	return true;
 }
@@ -451,7 +454,7 @@ bool KawaiiPhysicsSimpleWorldReadPath::RefreshSimulationSpaceLimitsInPlace(
 	{
 		return false;
 	}
-	return RefreshWorldLimitsToSimulationSpaceInPlace(Node, Output, TargetSpace, InBoxLimits, OutBoxLimits, NoOp);
+	return AnimNodeKawaiiPhysicsCollisionPrivate::RefreshWorldLimitsToSimulationSpaceInPlace(Node, Output, TargetSpace, InBoxLimits, OutBoxLimits, NoOp);
 }
 
 void FAnimNode_KawaiiPhysics::ApplyLimitsDataAsset(const FBoneContainer& RequiredBones)
@@ -475,21 +478,60 @@ void FAnimNode_KawaiiPhysics::ApplyLimitsDataAsset(const FBoneContainer& Require
 	RemoveAllSourceDataAssets(CapsuleLimitsData);
 	RemoveAllSourceDataAssets(TaperedCapsuleLimitsData);
 	RemoveAllSourceDataAssets(BoxLimitsData);
-	RemoveAllSourceDataAssets(PlanarLimitsData);
+	const int32 OldPlanarCount = PlanarLimitsData.Num();
 
 	if (LimitsDataAsset)
 	{
-		SphericalLimitsData.Append(LimitsDataAsset->SphericalLimits);
-		CapsuleLimitsData.Append(LimitsDataAsset->CapsuleLimits);
-		TaperedCapsuleLimitsData.Append(LimitsDataAsset->TaperedCapsuleLimits);
-		BoxLimitsData.Append(LimitsDataAsset->BoxLimits);
+		// スクリプトで作ったアセットの形状は SourceType が AnimNode のままなので、
+		// 外すときの目印として、取り込む側のコピーに DataAsset を付ける。
+		auto AppendDataAssetLimits = [](auto& Targets, const auto& Sources)
+		{
+			const int32 FirstNewIndex = Targets.Num();
+			Targets.Append(Sources);
+			for (int32 Index = FirstNewIndex; Index < Targets.Num(); ++Index)
+			{
+				Targets[Index].SourceType = ECollisionSourceType::DataAsset;
+			}
+		};
+		AppendDataAssetLimits(SphericalLimitsData, LimitsDataAsset->SphericalLimits);
+		AppendDataAssetLimits(CapsuleLimitsData, LimitsDataAsset->CapsuleLimits);
+		AppendDataAssetLimits(TaperedCapsuleLimitsData, LimitsDataAsset->TaperedCapsuleLimits);
+		AppendDataAssetLimits(BoxLimitsData, LimitsDataAsset->BoxLimits);
 		PlanarLimitsData.Append(LimitsDataAsset->PlanarLimits);
+		// 編集中の DataAsset 再同期では同じ平面のステップ履歴を引き継ぐ。
+		for (int32 NewIndex = OldPlanarCount; NewIndex < PlanarLimitsData.Num(); ++NewIndex)
+		{
+			FPlanarLimit& NewLimit = PlanarLimitsData[NewIndex];
+			NewLimit.SourceType = ECollisionSourceType::DataAsset;
+			for (int32 OldIndex = 0; OldIndex < OldPlanarCount; ++OldIndex)
+			{
+				const FPlanarLimit& OldLimit = PlanarLimitsData[OldIndex];
+#if WITH_EDITORONLY_DATA
+				const bool bSameLimit = OldLimit.Guid == NewLimit.Guid;
+#else
+				const bool bSameLimit = false;
+#endif
+				if (OldLimit.SourceType == ECollisionSourceType::DataAsset && bSameLimit)
+				{
+					NewLimit.PreviousStepPlane = OldLimit.PreviousStepPlane;
+					NewLimit.bHasPreviousStepPlane = OldLimit.bHasPreviousStepPlane;
+					break;
+				}
+			}
+		}
 
 		Initialize(SphericalLimitsData);
 		Initialize(CapsuleLimitsData);
 		Initialize(TaperedCapsuleLimitsData);
 		Initialize(BoxLimitsData);
 		Initialize(PlanarLimitsData);
+	}
+	for (int32 Index = OldPlanarCount - 1; Index >= 0; --Index)
+	{
+		if (PlanarLimitsData[Index].SourceType == ECollisionSourceType::DataAsset)
+		{
+			PlanarLimitsData.RemoveAt(Index);
+		}
 	}
 }
 
@@ -581,6 +623,15 @@ void FAnimNode_KawaiiPhysics::ApplyPhysicsAsset(const FBoneContainer& RequiredBo
 
 void FAnimNode_KawaiiPhysics::ApplyMirrorLimits(const FBoneContainer& RequiredBones)
 {
+	// 再生成する Mirror 平面だけの前回ステップ履歴を控える。
+	TArray<FPlanarLimit> PreviousPlanarLimits;
+	for (const FPlanarLimit& Limit : PlanarLimitsData)
+	{
+		if (Limit.SourceType == ECollisionSourceType::Mirror)
+		{
+			PreviousPlanarLimits.Add(Limit);
+		}
+	}
 	auto RemoveAllSourceMirrors = [](auto& Targets)
 	{
 		Targets.RemoveAll([](const FCollisionLimitBase& Limit)
@@ -625,9 +676,9 @@ void FAnimNode_KawaiiPhysics::ApplyMirrorLimits(const FBoneContainer& RequiredBo
 	}
 
 	TCustomBoneIndexArray<FSkeletonPoseBoneIndex, FSkeletonPoseBoneIndex> UncachedMirrorBoneIndexes;
-	TArray<FQuat> UncachedCSRefRotations;
+	TArray<FTransform> UncachedCSRefTransforms;
 	const auto* MirrorBoneIndexesPtr = &UncachedMirrorBoneIndexes;
-	const auto* CSRefRotationsPtr = &UncachedCSRefRotations;
+	const auto* CSRefTransformsPtr = &UncachedCSRefTransforms;
 	const FReferenceSkeleton& MeshRefSkeleton = RequiredBones.GetReferenceSkeleton();
 #if WITH_EDITOR
 	if (bCacheMirrorTablesForPIE)
@@ -639,16 +690,16 @@ void FAnimNode_KawaiiPhysics::ApplyMirrorLimits(const FBoneContainer& RequiredBo
 			CachedMirrorTables = MakeShared<FKawaiiPhysicsMirrorTableCache, ESPMode::ThreadSafe>(Inputs);
 		}
 		MirrorBoneIndexesPtr = &CachedMirrorTables->MirrorBoneIndexes;
-		CSRefRotationsPtr = &CachedMirrorTables->CSRefRotations;
+		CSRefTransformsPtr = &CachedMirrorTables->CSRefTransforms;
 	}
 	else
 #endif
 	{
 		MirrorDataTableForLimits->FillMirrorBoneIndexes(Skeleton, UncachedMirrorBoneIndexes);
-		KawaiiPhysicsMirrorUtils::BuildComponentSpaceRefRotations(MeshRefSkeleton, UncachedCSRefRotations);
+		KawaiiPhysicsMirrorUtils::BuildComponentSpaceRefTransforms(MeshRefSkeleton, UncachedCSRefTransforms);
 	}
 	const auto& MirrorBoneIndexes = *MirrorBoneIndexesPtr;
-	const auto& CSRefRotations = *CSRefRotationsPtr;
+	const auto& CSRefTransforms = *CSRefTransformsPtr;
 
 	const FReferenceSkeleton& SkeletonRefSkeleton = Skeleton->GetReferenceSkeleton();
 	const auto ResolveMirrorBoneName = [&SkeletonRefSkeleton, &MirrorBoneIndexes](FName BoneName) -> FName
@@ -679,7 +730,7 @@ void FAnimNode_KawaiiPhysics::ApplyMirrorLimits(const FBoneContainer& RequiredBo
 		return MeshRefSkeleton.FindBoneIndex(BoneName);
 	};
 
-	auto AppendMirrored = [&RequiredBones, &ResolveMirrorBoneName, &FindBoneIndex, &CSRefRotations, MirrorAxis,
+	auto AppendMirrored = [&RequiredBones, &ResolveMirrorBoneName, &FindBoneIndex, &CSRefTransforms, MirrorAxis,
 	                       this](const auto& NodeLimits, auto& MergedLimits)
 	{
 		using TLimit = typename TRemoveReference<decltype(MergedLimits)>::Type::ElementType;
@@ -688,11 +739,11 @@ void FAnimNode_KawaiiPhysics::ApplyMirrorLimits(const FBoneContainer& RequiredBo
 		KawaiiPhysicsMirrorUtils::AppendMirroredLimits(NodeLimits, NodeLimits, MergedLimits,
 		                                          bSkipMirroredBoneWithExistingCollision,
 		                                          ResolveMirrorBoneName, FindBoneIndex,
-		                                          CSRefRotations, MirrorAxis, NewLimits);
+		                                          CSRefTransforms, MirrorAxis, NewLimits);
 		KawaiiPhysicsMirrorUtils::AppendMirroredLimits(MergedLimits, NodeLimits, MergedLimits,
 		                                          bSkipMirroredBoneWithExistingCollision,
 		                                          ResolveMirrorBoneName, FindBoneIndex,
-		                                          CSRefRotations, MirrorAxis, NewLimits);
+		                                          CSRefTransforms, MirrorAxis, NewLimits);
 
 		for (auto& NewLimit : NewLimits)
 		{
@@ -706,6 +757,7 @@ void FAnimNode_KawaiiPhysics::ApplyMirrorLimits(const FBoneContainer& RequiredBo
 	AppendMirrored(TaperedCapsuleLimits, TaperedCapsuleLimitsData);
 	AppendMirrored(BoxLimits, BoxLimitsData);
 	AppendMirrored(PlanarLimits, PlanarLimitsData);
+	KawaiiPhysicsMirrorUtils::RestoreMirroredPlanarHistory(PreviousPlanarLimits, PlanarLimitsData);
 }
 
 void FAnimNode_KawaiiPhysics::ApplyBoneConstraintDataAsset(const FBoneContainer& RequiredBones)
@@ -967,10 +1019,22 @@ void FAnimNode_KawaiiPhysics::AdjustByWorldCollision(FComponentSpacePoseContext&
 		ConvertSimulationSpaceLocation(Output, SimulationSpace, EKawaiiPhysicsSimulationSpace::WorldSpace,
 		                               Bone.Location);
 
+	// 非有限値で sweep すると物理側の ensure に掛かる（位置はステップ後の RecoverFromNonFiniteState で戻る）
+	if ((TraceStartLocationWS + TraceEndLocationWS).ContainsNaN() || !FMath::IsFinite(Bone.PhysicsSettings.Radius))
+	{
+		return;
+	}
+
 	if (bIgnoreSelfComponent)
 	{
 		// sphere sweep
 		FHitResult Result;
+#if KAWAIIPHYSICS_CSV_STATS
+		if (bCsvCountersActive)
+		{
+			++CsvNumWorldCollisionSweeps;
+		}
+#endif
 		bool bHit = World->SweepSingleByChannel(
 			Result, TraceStartLocationWS, TraceEndLocationWS, FQuat::Identity,
 			WorldCollisionTraceChannelCache, FCollisionShape::MakeSphere(Bone.PhysicsSettings.Radius),
@@ -995,6 +1059,12 @@ void FAnimNode_KawaiiPhysics::AdjustByWorldCollision(FComponentSpacePoseContext&
 	{
 		// sphere sweep（ヒット後に対象ボーンを除外）
 		WorldCollisionHitsScratch.Reset();
+#if KAWAIIPHYSICS_CSV_STATS
+		if (bCsvCountersActive)
+		{
+			++CsvNumWorldCollisionSweeps;
+		}
+#endif
 		bool bHit = World->SweepMultiByChannel(WorldCollisionHitsScratch, TraceStartLocationWS,
 		                                       TraceEndLocationWS, FQuat::Identity, WorldCollisionTraceChannelCache,
 		                                       FCollisionShape::MakeSphere(Bone.PhysicsSettings.Radius),
@@ -1191,24 +1261,35 @@ void FAnimNode_KawaiiPhysics::AdjustByTaperedCapsuleCollision(FKawaiiPhysicsModi
 {
 	for (auto& TaperedCapsule : Limits)
 	{
-		if (!TaperedCapsule.bEnable || (TaperedCapsule.Radius0 <= 0.0f && TaperedCapsule.Radius1 <= 0.0f))
+		if (!TaperedCapsule.bEnable)
+		{
+			continue;
+		}
+		const float Radius0 = TaperedCapsule.GetClampedRadius0();
+		const float Radius1 = TaperedCapsule.GetClampedRadius1();
+		if (Radius0 <= 0.0f && Radius1 <= 0.0f)
 		{
 			continue;
 		}
 
 		FVector ClosestPoint = TaperedCapsule.Location;
-		// 負の半径が入り得るため、使用する半径は0以上に丸める。
-		float TaperedRadius = FMath::Max(FMath::Max(TaperedCapsule.Radius0, TaperedCapsule.Radius1), 0.0f);
+		float TaperedRadius = TaperedCapsule.GetFallbackSphereRadius();
 
-		if (TaperedCapsule.Length > KINDA_SMALL_NUMBER)
+		if (TaperedCapsule.UsesSphereFallback())
 		{
+			// 一方の端球が他方を包含する強いテーパーは大きい端球へ縮退させる（Edit Mode / Debug 描画と同じ形状）
+			ClosestPoint = TaperedCapsule.GetFallbackSphereCenter();
+		}
+		else
+		{
+			// 通常ケースは従来どおり、軸線分上の最近点（T=0 が +Z 端 = Radius0）で判定する
 			const FVector StartPoint = TaperedCapsule.CachedStartPoint;
 			const FVector Segment = TaperedCapsule.CachedSegment;
 			const float T = FMath::Clamp(FVector::DotProduct(Bone.Location - StartPoint, Segment) / TaperedCapsule.CachedSegmentSizeSq,
 			                             0.0f, 1.0f);
 			ClosestPoint = StartPoint + Segment * T;
-			// Chaos PhiWithNormal 準拠の近似（厳密な2球凸包SDFではない）
-			TaperedRadius = FMath::Max(FMath::Lerp(TaperedCapsule.Radius0, TaperedCapsule.Radius1, T), 0.0f);
+			// 半径は T で LERP（Chaos PhiWithNormal 準拠の近似。厳密な 2 球凸包 SDF ではなく、Edit Mode 表示もこの形状に合わせる）
+			TaperedRadius = FMath::Lerp(Radius0, Radius1, T);
 		}
 
 		const float LimitDistance = Bone.PhysicsSettings.Radius + TaperedRadius;
@@ -1257,7 +1338,7 @@ void FAnimNode_KawaiiPhysics::AdjustByBoxCollision(FKawaiiPhysicsModifyBone& Bon
 			// 境界のごく直外（Distance ≤ KINDA_SMALL_NUMBER）も含める（GetSafeNormal がゼロになる隙間を塞ぐ）。
 			if (bCenterInsideOrOnBox)
 			{
-				const FVector Penetration = Box.Extent - LocalSphereCenter.GetAbs();
+				const FVector Penetration = Box.CachedLocalBox.Max - LocalSphereCenter.GetAbs();
 				int32 Axis;
 				// 同値では X → Y → Z の順に選ぶ。
 				if (Penetration.X <= Penetration.Y && Penetration.X <= Penetration.Z)
@@ -1275,13 +1356,13 @@ void FAnimNode_KawaiiPhysics::AdjustByBoxCollision(FKawaiiPhysicsModifyBone& Bon
 
 				const double Sign = LocalSphereCenter[Axis] >= 0.0 ? 1.0 : -1.0;
 				FVector NewLocalSphereCenter = LocalSphereCenter;
-				NewLocalSphereCenter[Axis] = Sign * (Box.Extent[Axis] + SphereRadius);
+				NewLocalSphereCenter[Axis] = Sign * (Box.CachedLocalBox.Max[Axis] + SphereRadius);
 				Bone.Location = BoxTransform.TransformPosition(NewLocalSphereCenter);
 				continue;
 			}
 
 			// 外部の中心は従来どおり最近点から半径だけ押し出す。
-			if (Distance <= SphereRadius)
+			if (Distance < SphereRadius)
 			{
 				FVector PushOutDirection = PushOutVector.GetSafeNormal();
 				FVector NewLocalSphereCenter = ClosestPoint + PushOutDirection * SphereRadius;
@@ -1331,7 +1412,8 @@ void FAnimNode_KawaiiPhysics::AdjustByConvexCollision(FKawaiiPhysicsModifyBone& 
 	}
 }
 
-void FAnimNode_KawaiiPhysics::AdjustByPlanarCollision(FKawaiiPhysicsModifyBone& Bone, TArray<FPlanarLimit>& Limits)
+void FAnimNode_KawaiiPhysics::AdjustByPlanarCollision(FKawaiiPhysicsModifyBone& Bone, TArray<FPlanarLimit>& Limits,
+	                                                   bool bOnlyOvertake)
 {
 	for (auto& Planar : Limits)
 	{
@@ -1340,22 +1422,81 @@ void FAnimNode_KawaiiPhysics::AdjustByPlanarCollision(FKawaiiPhysicsModifyBone& 
 			continue;
 		}
 
+		const bool bOvertaken = SimulationSpace == EKawaiiPhysicsSimulationSpace::WorldSpace &&
+			Planar.bHasPreviousStepPlane &&
+			Planar.PreviousStepPlane.PlaneDot(Bone.PrevLocation) > 0.0f &&
+			Planar.Plane.PlaneDot(Bone.Location) < 0.0f;
+		if (bOnlyOvertake && !bOvertaken)
+		{
+			continue;
+		}
+
 		FVector PointOnPlane = FVector::PointPlaneProject(Bone.Location, Planar.Plane);
 		const float DistSquared = (Bone.Location - PointOnPlane).SizeSquared();
 
 		FVector IntersectionPoint;
-		if (DistSquared < Bone.PhysicsSettings.Radius * Bone.PhysicsSettings.Radius ||
-			FMath::SegmentPlaneIntersection(Bone.Location, Bone.PrevLocation, Planar.Plane, IntersectionPoint))
+		if (bOnlyOvertake || DistSquared < Bone.PhysicsSettings.Radius * Bone.PhysicsSettings.Radius ||
+			FMath::SegmentPlaneIntersection(Bone.Location, Bone.PrevLocation, Planar.Plane, IntersectionPoint) ||
+			bOvertaken)
 		{
 			Bone.Location = PointOnPlane + Planar.CachedNormal * Bone.PhysicsSettings.Radius;
 		}
 	}
 }
 
+void FAnimNode_KawaiiPhysics::AdjustPlanarCollisionOutput(FKawaiiPhysicsModifyBone& Bone)
+{
+	if (SimulationSpace != EKawaiiPhysicsSimulationSpace::WorldSpace || Bone.bSkipSimulate)
+	{
+		return;
+	}
+
+	auto ResolveOutput = [&Bone](const TArray<FPlanarLimit>& Limits)
+	{
+		for (const FPlanarLimit& Planar : Limits)
+		{
+			if (Planar.bEnable && Planar.bHasPreviousStepPlane &&
+				Planar.PreviousStepPlane.PlaneDot(Bone.Location) > 0.0f &&
+				Planar.Plane.PlaneDot(Bone.OutputLocation) < 0.0f)
+			{
+				Bone.OutputLocation = FVector::PointPlaneProject(Bone.OutputLocation, Planar.Plane) +
+					Planar.CachedNormal * Bone.PhysicsSettings.Radius;
+			}
+		}
+	};
+	ResolveOutput(PlanarLimits);
+	ResolveOutput(PlanarLimitsData);
+	if (bUseSharedCollision && !bSharedCollisionSource)
+	{
+		ResolveOutput(SharedPlanarLimits);
+	}
+}
+
+void FAnimNode_KawaiiPhysics::CapturePlanarCollisionStep()
+{
+	auto Capture = [](TArray<FPlanarLimit>& Limits)
+	{
+		for (FPlanarLimit& Planar : Limits)
+		{
+			Planar.PreviousStepPlane = Planar.Plane;
+			Planar.bHasPreviousStepPlane = Planar.bEnable;
+		}
+	};
+	Capture(PlanarLimits);
+	Capture(PlanarLimitsData);
+	Capture(SharedPlanarLimits);
+}
+
 void FAnimNode_KawaiiPhysics::AdjustByAngleLimit(
 	FKawaiiPhysicsModifyBone& Bone,
 	const FKawaiiPhysicsModifyBone& ParentBone)
 {
+	if (Bone.PhysicsSettings.LimitAngleMode == EKawaiiPhysicsLimitAngleMode::PerAxis)
+	{
+		AdjustByPerAxisAngleLimit(Bone, ParentBone);
+		return;
+	}
+
 	if (Bone.PhysicsSettings.LimitAngle == 0.0f)
 	{
 		return;
@@ -1377,6 +1518,28 @@ void FAnimNode_KawaiiPhysics::AdjustByAngleLimit(
 		}
 		BoneDir = BoneDir.RotateAngleAxis(-AngleOverLimit, RotationAxis);
 		Bone.Location = BoneDir * (Bone.Location - ParentBone.Location).Size() + ParentBone.Location;
+	}
+}
+
+void FAnimNode_KawaiiPhysics::AdjustByPerAxisAngleLimit(
+	FKawaiiPhysicsModifyBone& Bone,
+	const FKawaiiPhysicsModifyBone& ParentBone)
+{
+	const FVector BoneOffset = Bone.Location - ParentBone.Location;
+	const FVector BoneDirection = BoneOffset.GetSafeNormal();
+	const FVector PoseDirection = (Bone.PoseLocation - ParentBone.PoseLocation).GetSafeNormal();
+	if (BoneDirection.IsNearlyZero() || PoseDirection.IsNearlyZero())
+	{
+		return;
+	}
+
+	using namespace KawaiiPhysics::AngleLimit;
+	const FSwingFrame Frame = MakeSwingFrame(ParentBone.PoseRotation, BoneForwardAxis, PoseDirection);
+	FVector ClampedDirection = BoneDirection;
+	if (ClampDirection(Frame, PoseDirection, MakeSwingLimit(Bone.PhysicsSettings.PerAxisLimitAngle, BoneForwardAxis),
+	                   ClampedDirection))
+	{
+		Bone.Location = ParentBone.Location + ClampedDirection * BoneOffset.Size();
 	}
 }
 
@@ -1743,7 +1906,7 @@ void FAnimNode_KawaiiPhysics::WriteSharedCollisionToSubsystem(
 	FKawaiiPhysicsSharedCollisionData& Data = SharedCollisionPublishScratch;
 	Data.Reset();
 
-	const FLimitDimensionMapping Map = ComputeLimitDimensionMapping(
+	const AnimNodeKawaiiPhysicsCollisionPrivate::FLimitDimensionMapping Map = AnimNodeKawaiiPhysicsCollisionPrivate::ComputeLimitDimensionMapping(
 		*this, Output, SimulationSpace, EKawaiiPhysicsSimulationSpace::WorldSpace);
 
 	// ヘルパー: 有効なコリジョンを SimulationSpace→WorldSpace に変換して収集
@@ -1761,7 +1924,7 @@ void FAnimNode_KawaiiPhysics::WriteSharedCollisionToSubsystem(
 				Output, SimulationSpace, EKawaiiPhysicsSimulationSpace::WorldSpace, SimTransform);
 			Converted.Location = WorldTransform.GetLocation();
 			Converted.Rotation = WorldTransform.GetRotation();
-			ApplyScaledLimitDimensions(Converted, Limit, Map, [&](const FVector& Position)
+			AnimNodeKawaiiPhysicsCollisionPrivate::ApplyScaledLimitDimensions(Converted, Limit, Map, [&](const FVector& Position)
 			{
 				return ConvertSimulationSpaceLocation(
 					Output, SimulationSpace, EKawaiiPhysicsSimulationSpace::WorldSpace, Position);
@@ -1807,10 +1970,9 @@ void FAnimNode_KawaiiPhysics::UpdateSharedCollisionLimits(
 	SharedCapsuleLimits.Reset();
 	SharedTaperedCapsuleLimits.Reset();
 	SharedBoxLimits.Reset();
-	SharedPlanarLimits.Reset();
-
 	if (!CachedSharedCollisionEntry.IsValid())
 	{
+		SharedPlanarLimits.Reset();
 		return;
 	}
 
@@ -1818,13 +1980,41 @@ void FAnimNode_KawaiiPhysics::UpdateSharedCollisionLimits(
 
 	if (SharedCollisionMergedData.IsEmpty())
 	{
+		SharedPlanarLimits.Reset();
 		return;
 	}
 
 	// source ノードは Convex を publish しない。SimpleWorld 経路が Planar を捨てるのと対称の扱い。
 	KawaiiPhysicsSimpleWorldReadPath::AppendSharedCollisionDataToSimulationSpace(*this, Output, SimulationSpace, SharedCollisionMergedData,
 		SharedSphericalLimits, SharedCapsuleLimits, SharedTaperedCapsuleLimits, SharedBoxLimits,
-		&SharedPlanarLimits, nullptr);
+		nullptr, nullptr);
+	auto RecomputePlane = [](FPlanarLimit& Limit, const FTransform& Transform)
+	{
+		Limit.Plane = FPlane(Limit.Location, Transform.GetRotation().GetUpVector());
+	};
+	bool bSamePlanarLimits = SharedPlanarLimits.Num() == SharedCollisionMergedData.PlanarLimits.Num();
+	for (int32 Index = 0; bSamePlanarLimits && Index < SharedPlanarLimits.Num(); ++Index)
+	{
+		const FPlanarLimit& OldLimit = SharedPlanarLimits[Index];
+		const FPlanarLimit& NewLimit = SharedCollisionMergedData.PlanarLimits[Index];
+		bSamePlanarLimits = OldLimit.DrivingBone.BoneName == NewLimit.DrivingBone.BoneName &&
+			OldLimit.OffsetLocation == NewLimit.OffsetLocation && OldLimit.OffsetRotation == NewLimit.OffsetRotation &&
+			OldLimit.SourceType == NewLimit.SourceType;
+#if WITH_EDITORONLY_DATA
+		bSamePlanarLimits = bSamePlanarLimits && OldLimit.Guid == NewLimit.Guid;
+#endif
+	}
+	if (bSamePlanarLimits)
+	{
+		AnimNodeKawaiiPhysicsCollisionPrivate::RefreshWorldLimitsToSimulationSpaceInPlace(
+			*this, Output, SimulationSpace, SharedCollisionMergedData.PlanarLimits, SharedPlanarLimits, RecomputePlane);
+	}
+	else
+	{
+		SharedPlanarLimits.Reset();
+		AnimNodeKawaiiPhysicsCollisionPrivate::AppendWorldLimitsToSimulationSpace(
+			*this, Output, SimulationSpace, SharedCollisionMergedData.PlanarLimits, SharedPlanarLimits, RecomputePlane);
+	}
 }
 
 FKawaiiPhysicsSimpleWorldCollisionDesc FAnimNode_KawaiiPhysics::BuildSimpleWorldCollisionDesc() const
@@ -2051,9 +2241,9 @@ void FAnimNode_KawaiiPhysics::InitializeSimpleWorldCollision()
 	}
 }
 
-namespace
+namespace AnimNodeKawaiiPhysicsCollisionPrivate
 {
-	void CopySimpleWorldLimitsToSimulationSpace(
+	static void CopySimpleWorldLimitsToSimulationSpace(
 		const FAnimNode_KawaiiPhysics& Node, FComponentSpacePoseContext& Output,
 		EKawaiiPhysicsSimulationSpace TargetSpace, const FKawaiiPhysicsSharedCollisionData& Source,
 		TArray<FSphericalLimit>& Spheres, TArray<FCapsuleLimit>& Capsules,
@@ -2092,7 +2282,7 @@ namespace
 			Target.UpdateRuntimeCache();
 		}
 	}
-}
+} // namespace AnimNodeKawaiiPhysicsCollisionPrivate
 
 void FAnimNode_KawaiiPhysics::UpdateSimpleWorldCollisionLimits(FComponentSpacePoseContext& Output,
                                                               bool bInitializeAlreadyAttempted)
@@ -2225,7 +2415,7 @@ void FAnimNode_KawaiiPhysics::UpdateSimpleWorldCollisionLimits(FComponentSpacePo
 			LastReadSimpleWorldShapeSerial = ShapeSerial;
 			LastReadSimpleWorldMemberSerialSum = MemberSerialSum;
 
-			CopySimpleWorldLimitsToSimulationSpace(
+			AnimNodeKawaiiPhysicsCollisionPrivate::CopySimpleWorldLimitsToSimulationSpace(
 				*this, Output, SimulationSpace, SimpleWorldMergedScratch,
 				SimpleWorldSphericalLimits, SimpleWorldCapsuleLimits, SimpleWorldTaperedCapsuleLimits,
 				SimpleWorldBoxLimits, SimpleWorldConvexLimits);
@@ -2236,7 +2426,7 @@ void FAnimNode_KawaiiPhysics::UpdateSimpleWorldCollisionLimits(FComponentSpacePo
 			SimpleWorldBoxLimits, SimpleWorldConvexLimits))
 		{
 			// 配列数がずれた場合は、前回配列が外部テスト注入や将来の形状追加で変わった可能性があるため全再構築へ戻す。
-			CopySimpleWorldLimitsToSimulationSpace(
+			AnimNodeKawaiiPhysicsCollisionPrivate::CopySimpleWorldLimitsToSimulationSpace(
 				*this, Output, SimulationSpace, SimpleWorldMergedScratch,
 				SimpleWorldSphericalLimits, SimpleWorldCapsuleLimits, SimpleWorldTaperedCapsuleLimits,
 				SimpleWorldBoxLimits, SimpleWorldConvexLimits);
@@ -2251,7 +2441,7 @@ void FAnimNode_KawaiiPhysics::UpdateSimpleWorldCollisionLimits(FComponentSpacePo
 
 			SimpleWorldGroundBoxLimits.Reset();
 			auto NoOp = [](FBoxLimit&, const FTransform&) {};
-			AppendWorldLimitsToSimulationSpace(*this, Output, SimulationSpace, SimpleWorldGroundScratch.BoxLimits,
+			AnimNodeKawaiiPhysicsCollisionPrivate::AppendWorldLimitsToSimulationSpace(*this, Output, SimulationSpace, SimpleWorldGroundScratch.BoxLimits,
 				SimpleWorldGroundBoxLimits, NoOp);
 		}
 		else if (!KawaiiPhysicsSimpleWorldReadPath::RefreshSimulationSpaceLimitsInPlace(
@@ -2260,7 +2450,7 @@ void FAnimNode_KawaiiPhysics::UpdateSimpleWorldCollisionLimits(FComponentSpacePo
 			// 配列数がずれた場合は、地面 Box の有無が外部から変わった可能性があるため全再構築へ戻す。
 			SimpleWorldGroundBoxLimits.Reset();
 			auto NoOp = [](FBoxLimit&, const FTransform&) {};
-			AppendWorldLimitsToSimulationSpace(*this, Output, SimulationSpace, SimpleWorldGroundScratch.BoxLimits,
+			AnimNodeKawaiiPhysicsCollisionPrivate::AppendWorldLimitsToSimulationSpace(*this, Output, SimulationSpace, SimpleWorldGroundScratch.BoxLimits,
 				SimpleWorldGroundBoxLimits, NoOp);
 		}
 
@@ -2339,7 +2529,7 @@ void FAnimNode_KawaiiPhysics::UpdateSimpleWorldCollisionLimits(FComponentSpacePo
 			CachedSimpleWorldCollisionSkelComp, SimpleWorldMergedScratch, false);
 		LastReadSimpleWorldShapeSerial = ShapeSerial;
 
-		CopySimpleWorldLimitsToSimulationSpace(
+		AnimNodeKawaiiPhysicsCollisionPrivate::CopySimpleWorldLimitsToSimulationSpace(
 			*this, Output, SimulationSpace, SimpleWorldMergedScratch,
 			SimpleWorldSphericalLimits, SimpleWorldCapsuleLimits, SimpleWorldTaperedCapsuleLimits,
 			SimpleWorldBoxLimits, SimpleWorldConvexLimits);
@@ -2350,7 +2540,7 @@ void FAnimNode_KawaiiPhysics::UpdateSimpleWorldCollisionLimits(FComponentSpacePo
 		SimpleWorldBoxLimits, SimpleWorldConvexLimits))
 	{
 		// 配列数がずれた場合は、前回配列が外部テスト注入や将来の形状追加で変わった可能性があるため全再構築へ戻す。
-		CopySimpleWorldLimitsToSimulationSpace(
+		AnimNodeKawaiiPhysicsCollisionPrivate::CopySimpleWorldLimitsToSimulationSpace(
 			*this, Output, SimulationSpace, SimpleWorldMergedScratch,
 			SimpleWorldSphericalLimits, SimpleWorldCapsuleLimits, SimpleWorldTaperedCapsuleLimits,
 			SimpleWorldBoxLimits, SimpleWorldConvexLimits);
@@ -2365,7 +2555,7 @@ void FAnimNode_KawaiiPhysics::UpdateSimpleWorldCollisionLimits(FComponentSpacePo
 
 		SimpleWorldGroundBoxLimits.Reset();
 		auto NoOp = [](FBoxLimit&, const FTransform&) {};
-		AppendWorldLimitsToSimulationSpace(*this, Output, SimulationSpace, SimpleWorldGroundScratch.BoxLimits,
+		AnimNodeKawaiiPhysicsCollisionPrivate::AppendWorldLimitsToSimulationSpace(*this, Output, SimulationSpace, SimpleWorldGroundScratch.BoxLimits,
 			SimpleWorldGroundBoxLimits, NoOp);
 	}
 	else if (!KawaiiPhysicsSimpleWorldReadPath::RefreshSimulationSpaceLimitsInPlace(
@@ -2374,7 +2564,7 @@ void FAnimNode_KawaiiPhysics::UpdateSimpleWorldCollisionLimits(FComponentSpacePo
 		// 配列数がずれた場合は、地面 Box の有無が外部から変わった可能性があるため全再構築へ戻す。
 		SimpleWorldGroundBoxLimits.Reset();
 		auto NoOp = [](FBoxLimit&, const FTransform&) {};
-		AppendWorldLimitsToSimulationSpace(*this, Output, SimulationSpace, SimpleWorldGroundScratch.BoxLimits,
+		AnimNodeKawaiiPhysicsCollisionPrivate::AppendWorldLimitsToSimulationSpace(*this, Output, SimulationSpace, SimpleWorldGroundScratch.BoxLimits,
 			SimpleWorldGroundBoxLimits, NoOp);
 	}
 

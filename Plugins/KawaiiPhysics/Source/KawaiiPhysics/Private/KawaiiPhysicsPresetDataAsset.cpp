@@ -3,6 +3,7 @@
 #include "KawaiiPhysicsPresetDataAsset.h"
 
 #include "KawaiiPhysicsCustomExternalForce.h"
+#include "KawaiiPhysicsPropertyCompare.h"
 #include "Serialization/CustomVersion.h"
 #include "UObject/PropertyPortFlags.h"
 #include "UObject/UnrealType.h"
@@ -34,11 +35,11 @@ FCustomVersionRegistration GRegisterKawaiiPhysicsPresetVersion(FKawaiiPhysicsPre
                                                                FKawaiiPhysicsPresetVersion::LatestVersion,
                                                                TEXT("KawaiiPhysicsPreset"));
 
-namespace
+namespace KawaiiPhysicsPresetDataAssetPrivate
 {
 	constexpr uint32 KawaiiPhysicsPresetIdenticalPortFlags = PPF_DeepComparison | PPF_DeepCompareInstances;
 
-	const TSet<FName>& GetBoneAssignmentPropertyNames()
+	static const TSet<FName>& GetBoneAssignmentPropertyNames()
 	{
 		static const TSet<FName> Names = {
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, RootBone),
@@ -48,7 +49,7 @@ namespace
 		return Names;
 	}
 
-	const TSet<FName>& GetDeniedPropertyNames()
+	static const TSet<FName>& GetDeniedPropertyNames()
 	{
 		static const TSet<FName> Names = {
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, DeltaTime),
@@ -56,7 +57,17 @@ namespace
 		return Names;
 	}
 
-	const TSet<FName>& GetCopyTargetPropertyNames()
+	// 演出やゲームプレイで切り替える実行時の状態。揺れの調整値ではないためプリセットには含めないが、
+	// プロジェクト側から制御できるようにノードプロパティ API からは触れるようにする
+	static const TSet<FName>& GetRuntimeOnlyPropertyNames()
+	{
+		static const TSet<FName> Names = {
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, TimeScale),
+		};
+		return Names;
+	}
+
+	static const TSet<FName>& GetCopyTargetPropertyNames()
 	{
 		static const TSet<FName> Names = {
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, DummyBoneLength),
@@ -111,6 +122,7 @@ namespace
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, bEnableWind),
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, WindScale),
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, WindDirectionNoiseAngle),
+			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, WindSampleMode),
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, SimpleExternalForce),
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, bUseWorldSpaceSimpleExternalForce),
 			GET_MEMBER_NAME_CHECKED(FAnimNode_KawaiiPhysics, ExternalForces),
@@ -135,7 +147,7 @@ namespace
 		return Names;
 	}
 
-	void CopyNodeProperty(const FProperty& Property,
+	static void CopyNodeProperty(const FProperty& Property,
 	                      const FAnimNode_KawaiiPhysics& SourceNode,
 	                      FAnimNode_KawaiiPhysics& DestinationNode,
 	                      UObject* CustomExternalForceOuter)
@@ -152,18 +164,23 @@ namespace
 		Property.CopyCompleteValue_InContainer(&DestinationNode, &SourceNode);
 	}
 
-}
+} // namespace KawaiiPhysicsPresetDataAssetPrivate
 
 EKawaiiPhysicsPresetPropertyClass UKawaiiPhysicsPresetDataAsset::ClassifyNodeProperty(const FProperty& Property)
 {
 	const FName PropertyName = Property.GetFName();
 	if (Property.HasAnyPropertyFlags(CPF_Transient | CPF_EditorOnly) ||
-		GetDeniedPropertyNames().Contains(PropertyName))
+		KawaiiPhysicsPresetDataAssetPrivate::GetDeniedPropertyNames().Contains(PropertyName))
 	{
 		return EKawaiiPhysicsPresetPropertyClass::Deny;
 	}
 
-	if (GetBoneAssignmentPropertyNames().Contains(PropertyName))
+	if (KawaiiPhysicsPresetDataAssetPrivate::GetRuntimeOnlyPropertyNames().Contains(PropertyName))
+	{
+		return EKawaiiPhysicsPresetPropertyClass::RuntimeOnly;
+	}
+
+	if (KawaiiPhysicsPresetDataAssetPrivate::GetBoneAssignmentPropertyNames().Contains(PropertyName))
 	{
 		return EKawaiiPhysicsPresetPropertyClass::BoneAssignment;
 	}
@@ -173,7 +190,7 @@ EKawaiiPhysicsPresetPropertyClass UKawaiiPhysicsPresetDataAsset::ClassifyNodePro
 		return EKawaiiPhysicsPresetPropertyClass::Tag;
 	}
 
-	if (GetCopyTargetPropertyNames().Contains(PropertyName))
+	if (KawaiiPhysicsPresetDataAssetPrivate::GetCopyTargetPropertyNames().Contains(PropertyName))
 	{
 		return EKawaiiPhysicsPresetPropertyClass::CopyTarget;
 	}
@@ -192,6 +209,7 @@ bool UKawaiiPhysicsPresetDataAsset::ShouldApplyNodeProperty(const FProperty& Pro
 		return Options.bApplyBoneAssignment;
 	case EKawaiiPhysicsPresetPropertyClass::Tag:
 		return Options.bApplyTag;
+	case EKawaiiPhysicsPresetPropertyClass::RuntimeOnly:
 	case EKawaiiPhysicsPresetPropertyClass::Deny:
 	case EKawaiiPhysicsPresetPropertyClass::Unknown:
 	default:
@@ -224,7 +242,7 @@ void UKawaiiPhysicsPresetDataAsset::CopyFromNode(const FAnimNode_KawaiiPhysics& 
 			PropertyClass == EKawaiiPhysicsPresetPropertyClass::BoneAssignment ||
 			PropertyClass == EKawaiiPhysicsPresetPropertyClass::Tag)
 		{
-			CopyNodeProperty(Property, SourceNode, Node, this);
+			KawaiiPhysicsPresetDataAssetPrivate::CopyNodeProperty(Property, SourceNode, Node, this);
 		}
 	}
 
@@ -255,7 +273,7 @@ void UKawaiiPhysicsPresetDataAsset::ApplyToNode(FAnimNode_KawaiiPhysics& TargetN
 			continue;
 		}
 
-		CopyNodeProperty(Property, Node, TargetNode, TargetOuter);
+		KawaiiPhysicsPresetDataAssetPrivate::CopyNodeProperty(Property, Node, TargetNode, TargetOuter);
 	}
 }
 
@@ -285,9 +303,16 @@ bool UKawaiiPhysicsPresetDataAsset::MatchesNode(const FAnimNode_KawaiiPhysics& T
 			OutComparedProperties->Add(PropertyName);
 		}
 
-		if (!Property.Identical_InContainer(&Node, &TargetNode, 0, KawaiiPhysicsPresetIdenticalPortFlags))
+		for (int32 ArrayIndex = 0; ArrayIndex < Property.ArrayDim; ++ArrayIndex)
 		{
-			OutDiffProperties.Add(PropertyName);
+			if (!KawaiiPhysicsPropertyComparePrivate::ArePropertyValuesIdentical(&Property,
+				Property.ContainerPtrToValuePtr<void>(&Node, ArrayIndex),
+				Property.ContainerPtrToValuePtr<void>(&TargetNode, ArrayIndex),
+				KawaiiPhysicsPresetDataAssetPrivate::KawaiiPhysicsPresetIdenticalPortFlags))
+			{
+				OutDiffProperties.Add(PropertyName);
+				break;
+			}
 		}
 	}
 

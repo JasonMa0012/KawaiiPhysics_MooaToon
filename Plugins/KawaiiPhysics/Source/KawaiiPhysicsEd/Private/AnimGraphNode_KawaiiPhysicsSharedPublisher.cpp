@@ -33,7 +33,7 @@
 
 #define LOCTEXT_NAMESPACE "KawaiiPhysics"
 
-namespace
+namespace AnimGraphNodeKawaiiPhysicsSharedPublisherPrivate
 {
 	void ShowSharedPublisherNotification(const FText& NotificationText)
 	{
@@ -155,18 +155,18 @@ namespace
 		const int32 NumReaders = SimpleWorldEntry.IsValid() ? SimpleWorldEntry->GetNumReaders() : 0;
 
 		return FText::Format(
-			LOCTEXT("SharedPublisherPreviewPublishing", "Publishing: {0} / serial {1} / readers {2}"),
+			LOCTEXT("SharedPublisherPreviewPublishing", "Publishing: {0} / serial {1} / Simple World Collision readers {2}"),
 			FText::FromString(LiveNode->GetResolvedTag().ToString()),
 			FText::AsNumber(static_cast<int64>(PublishSerial)),
 			FText::AsNumber(NumReaders));
 	}
-}
+} // namespace AnimGraphNodeKawaiiPhysicsSharedPublisherPrivate
 
 FText UAnimGraphNode_KawaiiPhysicsSharedPublisher::GetNodeTitle(ENodeTitleType::Type TitleType) const
 {
 	if (!CachedNodeTitles.IsTitleCached(TitleType, this))
 	{
-		const FText NodeTitle = LOCTEXT("SharedPublisherNodeTitle", "Kawaii Physics Shared Publisher");
+		const FText NodeTitle = LOCTEXT("SharedPublisherNodeTitle", "Kawaii Physics Shared Publisher (Experimental)");
 		if (TitleType == ENodeTitleType::FullTitle)
 		{
 			const FText TagText = Node.SharedGroupTag.IsValid()
@@ -189,7 +189,7 @@ FText UAnimGraphNode_KawaiiPhysicsSharedPublisher::GetNodeTitle(ENodeTitleType::
 FText UAnimGraphNode_KawaiiPhysicsSharedPublisher::GetTooltipText() const
 {
 	return LOCTEXT("SharedPublisherNodeTooltip",
-	               "Publishes Simple World Collision gather settings and wind state to every Kawaii Physics node that shares the same Shared Group Tag.\nPlace one per character (actor family) in the body mesh's Post Process AnimBP or on the trunk right before Output Pose.\nConsumers: set Simple World Collision > Source to Shared or Auto with the same tag.");
+	               "Experimental: settings and behavior may change in a future version.\nPublishes Simple World Collision gather settings and wind state to every Kawaii Physics node that shares the same Shared Group Tag.\nPlace one per character (actor family) in the body mesh's Post Process AnimBP or on the trunk right before Output Pose.\nConsumers: set Simple World Collision > Source, or a Procedural Wind's Wind Source, to Shared or Auto with the same tag.");
 }
 
 FString UAnimGraphNode_KawaiiPhysicsSharedPublisher::GetNodeCategory() const
@@ -224,7 +224,7 @@ void UAnimGraphNode_KawaiiPhysicsSharedPublisher::PostEditChangeChainProperty(
 void UAnimGraphNode_KawaiiPhysicsSharedPublisher::PushSharedWindEditToLiveInstance(
 	const FPropertyChangedChainEvent& PropertyChangedEvent)
 {
-	if (!IsSharedWindChainEdit(PropertyChangedEvent))
+	if (!AnimGraphNodeKawaiiPhysicsSharedPublisherPrivate::IsSharedWindChainEdit(PropertyChangedEvent))
 	{
 		return;
 	}
@@ -391,7 +391,7 @@ void UAnimGraphNode_KawaiiPhysicsSharedPublisher::CustomizeDetails(IDetailLayout
 		SNew(STextBlock)
 		.Text_Lambda([WeakThis = TWeakObjectPtr<UAnimGraphNode_KawaiiPhysicsSharedPublisher>(this)]()
 		{
-			return MakePreviewStatusText(WeakThis);
+			return AnimGraphNodeKawaiiPhysicsSharedPublisherPrivate::MakePreviewStatusText(WeakThis);
 		})
 		.Font(DetailBuilder.GetDetailFont())
 	];
@@ -420,7 +420,7 @@ void UAnimGraphNode_KawaiiPhysicsSharedPublisher::CustomizeDetails(IDetailLayout
 		]
 	];
 
-	HideIgnoredSharedWindProperties(DetailBuilder);
+	AnimGraphNodeKawaiiPhysicsSharedPublisherPrivate::HideIgnoredSharedWindProperties(DetailBuilder);
 
 	DetailBuilder.SortCategories([](const TMap<FName, IDetailCategoryBuilder*>& Categories)
 	{
@@ -441,7 +441,7 @@ void UAnimGraphNode_KawaiiPhysicsSharedPublisher::FindConsumers()
 	KawaiiPhysicsEdUtils::FindKawaiiPhysicsConsumerGraphNodes(GetAnimBlueprint(), Node.SharedGroupTag, Consumers);
 	if (Consumers.IsEmpty())
 	{
-		ShowSharedPublisherNotification(LOCTEXT("SharedPublisherNoConsumerNotification",
+		AnimGraphNodeKawaiiPhysicsSharedPublisherPrivate::ShowSharedPublisherNotification(LOCTEXT("SharedPublisherNoConsumerNotification",
 		                                       "No consumer in this Animation Blueprint"));
 		return;
 	}

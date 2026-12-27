@@ -9,7 +9,7 @@
 #if WITH_EDITOR
 
 /** Immutable snapshot: copied anim nodes may share it, but never mutate one another's cache. */
-struct FKawaiiPhysicsMirrorTableCache
+struct KAWAIIPHYSICS_API FKawaiiPhysicsMirrorTableCache
 {
 	struct FInputs
 	{
@@ -26,7 +26,7 @@ struct FKawaiiPhysicsMirrorTableCache
 	SIZE_T GetAllocatedSize() const;
 
 	TCustomBoneIndexArray<FSkeletonPoseBoneIndex, FSkeletonPoseBoneIndex> MirrorBoneIndexes;
-	TArray<FQuat> CSRefRotations;
+	TArray<FTransform> CSRefTransforms;
 
 private:
 	struct FMeshBoneSnapshot
@@ -34,6 +34,7 @@ private:
 		FName Name;
 		int32 ParentIndex;
 		FQuat Rotation;
+		FVector Scale;
 	};
 
 	FObjectKey TableKey;
